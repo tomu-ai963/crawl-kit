@@ -1,0 +1,5 @@
+# Keep the .mjs files LF: a CRLF "#!" line breaks vitest in projects that copy them (git core.autocrlf=true).
+*.mjs text eol=lf
+*.d.mts text eol=lf
+*.json text eol=lf
+*.sql text eol=lf
