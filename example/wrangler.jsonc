@@ -1,0 +1,17 @@
+// ローカル確認用（本番にはデプロイしない）。
+//   npx wrangler d1 execute CRAWL_DB --local --file=../schema.sql
+//   npx wrangler dev
+// database_id はローカル用のダミー。本番に組み込むときは `wrangler d1 create` が出した値に置き換える
+{
+  "name": "crawl-kit-example",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-11-01",
+  "d1_databases": [
+    {
+      "binding": "CRAWL_DB",
+      "database_name": "crawl-kit-example",
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ],
+  "triggers": { "crons": ["17 18 * * *"] }
+}
