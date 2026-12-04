@@ -36,7 +36,7 @@ example/            ← ローカル確認用の最小の Worker（wrangler dev�
 
 #### 版の番号（コピー元とのずれに気づく）
 
-`crawl-lib.mjs` / `crawl-worker.mjs` / `crawl-ranges.mjs` は `VERSION` を export します（今は `0.1.0`）。
+`crawl-lib.mjs` / `crawl-worker.mjs` / `crawl-ranges.mjs` は `VERSION` を export します（今は `0.2.0`）。
 
 - 版が違うと、import した時点でエラーになります（一部のファイルだけ差し替えた状態を防ぐ）
 - `node crawl/crawl-ranges.mjs --version` で、組み込み先の版を表示できます
@@ -44,7 +44,7 @@ example/            ← ローカル確認用の最小の Worker（wrangler dev�
 
   ```js
   import { VERSION } from "../crawl/crawl-lib.mjs";
-  assert.equal(VERSION, "0.1.0"); // kit 本体の package.json の version と同じにする
+  assert.equal(VERSION, "0.2.0"); // kit 本体の package.json の version と同じにする
   ```
 
 `test/` `example/` `package.json` は kit 自体のテスト用です。組み込み先にはコピー不要です。
@@ -133,7 +133,10 @@ Hono の場合は `fetch: withCrawlLog(crawlConfig, app.fetch)` です。既存�
 - 応答はハンドラーが返したものを**そのまま**返します（本文・ステータス・ヘッダーに触れない）
 - 記録は `ctx.waitUntil` で応答のあとに行います。記録に失敗しても応答には影響せず、`console.error` に出るだけです
 - ハンドラーが例外を投げた場合はそのまま投げ直します（記録は status 500 として残す）
-- 保存するのはパスだけで、クエリ文字列は保存しません（トークンなどが入っていることがあるため）
+- 保存するのはパスだけで、クエリ文字列とフラグメント（`?…` `#…`）は保存しません（トークンやメールアドレスが入っていることがあるため）。
+  `withCrawlLog` は `URL.pathname` を使い、`buildRecord` を直接呼んだ場合も `?` `#` 以降を落とします
+- 生の User-Agent は保存しません。保存するのは判定したボット名（表の名前か、英数字と `. _ -` だけに絞った名前）です
+- IP は IP アドレスとして正しい形のときだけ、国（`request.cf.country`）は 2 文字のコードのときだけ保存します
 - 設定に誤りがあると、起動時（`wrangler dev` の時点）にエラーになります
 
 ### GEO Kit と重ねる
@@ -208,8 +211,11 @@ npx wrangler secret put CRAWL_DISCORD_WEBHOOK
 }
 ```
 
-- 1 つの D1 を複数のアプリで共有する場合、各アプリの `siteId` を変えてください。ダッシュボードの「サイト」で切り替え・まとめて表示できます
-- 保持期間（`retentionDays`）を過ぎた行は、cron で**自分の siteId の行だけ**消します
+- 1 つの D1 を複数のアプリで共有する場合、各アプリの `siteId` を変えてください。
+  ダッシュボードに出るのは**既定では自分の siteId だけ**です（`dashboard.sites: "self"`）。ほかのアプリの分も見たいアプリだけ `"all"` にします（下の「複数アプリで D1 を共有するとき」）
+- 保持期間（`retentionDays`）を過ぎた行は、cron で**自分の siteId の行だけ**消します（上限の数え上げ・超過の件数の古い行も消します）
+- **0.1.0 から更新する場合**: 0.2.0 で上限用のテーブル（`crawl_rate` / `crawl_dropped`）が増えました。`schema.sql` は何度流しても同じ結果になるので、
+  `cp crawl/schema.sql migrations/0002_crawl_kit_0_2_0.sql` として、次のマイグレーションに適用してください（無いと記録が失敗し、`console.error` に出ます）
 - ローカル開発の `CRAWL_TOKEN` は `.dev.vars` に書きます（`.gitignore` に `.dev.vars*` があることを確認）
 
 ## ダッシュボード
@@ -217,12 +223,41 @@ npx wrangler secret put CRAWL_DISCORD_WEBHOOK
 `GET /__crawl`（`dashboard.path`）を開くと、Basic 認証のあとで一覧が出ます。スマホでも見られます。
 
 - ユーザー名は何でもよく、パスワードがシークレット `CRAWL_TOKEN` です（比較は時間一定）
-- `CRAWL_TOKEN` が未設定（または 16 文字未満）の場合、ダッシュボードは 404 を返します
+- **`CRAWL_TOKEN` が未設定、または 16 文字未満の場合、ダッシュボードは 404 を返します**（ダッシュボードがあることも見せない）。
+  16 文字未満のときは、総当たりで破られやすいので無効にしたうえで `console.error` に理由を出します。ランダムな 32 文字程度を推奨します
+  （例: `node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))" | npx wrangler secret put CRAWL_TOKEN`）
 - 応答には `X-Robots-Tag: noindex, nofollow` と `Cache-Control: no-store` を付けます
-- 絞り込み: `?days=1|7|30|90`（既定 7。`retentionDays` を超えない）・`&site=<siteId>`（`*` で全サイト）・`&category=training` など
+- 絞り込み: `?days=1|7|30|90`（既定 7。`retentionDays` を超えない）・`&category=training` など。
+  `&site=<siteId>`（`*` で全サイト）は `dashboard.sites: "all"` のときだけ効きます
 - `?format=json` で同じ集計を JSON で返します
 - 日別件数の日付の区切りは `dashboard.utcOffsetMinutes`（既定 540 = 日本時間）
 - 総当たりへの回数制限は kit では行いません。Cloudflare の Rate limiting rules でダッシュボードのパスを制限するとより安全です
+- 画面に出す値（パス・ボット名・IP・国・siteId など、外から来た値）は、すべて HTML エスケープしています。
+  応答の `Content-Security-Policy` は `default-src 'none'`（スクリプトは自前のものも含めて一切動かない）です
+
+### 複数アプリで D1 を共有するとき（`dashboard.sites`）
+
+| 値 | ダッシュボードに出るもの |
+|---|---|
+| `"self"`（既定） | 自分の `siteId` の記録だけ。`?site=` を付けても無視し、ほかのアプリの siteId の一覧も出しません |
+| `"all"` | 既定は自分の siteId。「サイト」の選択肢（`?site=<siteId>` / `*`）で、同じ D1 のほかのアプリも見られます |
+
+ダッシュボードのパスワードはアプリごとの `CRAWL_TOKEN` です。`"all"` にしたアプリのパスワードを知っている人は、同じ D1 の全アプリの記録（ボットと suspicious の IP を含む）を見られます。
+
+### 記録の上限（洪水対策・`rateLimit`）
+
+同じ IP からの大量のスキャンや、1 つのボットの連続アクセスで D1 が埋まらないよう、**同じ siteId・同じ IP・同じカテゴリ**ごとに上限をかけます。
+
+| 設定 | 既定 | 数え方 |
+|---|---|---|
+| `rateLimit.perMinute` | 30 | その 1 分（UTC の分）に来た回数。超えた分は記録しない |
+| `rateLimit.perDay` | 1000 | その日（`utcOffsetMinutes` の日付）に記録した件数。達したらその日はもう記録しない |
+
+- 上限を超えた分は行を作らず、`crawl_dropped` に「日付・IP・カテゴリごとの件数」だけを数えます。ダッシュボードの「上限を超えて記録しなかった分」と JSON の `dropped` に出ます
+- 数え上げ・記録・超過の件数は、D1 の 1 回の batch（トランザクション）で行います。上限を超えたリクエストも、数え上げのために D1 への書き込みは発生します
+  （大量の攻撃そのものは、Cloudflare の WAF・Rate limiting rules で止めてください）
+- D1 が無い（console に出すだけの）ときは、Worker のインスタンスの中だけで数えます（インスタンスごとに別に数えるので目安です）
+- `"rateLimit": false` で上限をなくせます。応答には一切影響しません（上限を超えても、ハンドラーの応答をそのまま返します）
 
 ### Discord への前日のまとめ（任意）
 
@@ -239,7 +274,9 @@ npx wrangler secret put CRAWL_DISCORD_WEBHOOK
 | `retentionDays` | 90 | 保持日数。cron で過ぎた行を消す |
 | `storage.binding` | `CRAWL_DB` | D1 の binding 名。無ければ console に出すだけ |
 | `dashboard.path` | `/__crawl` | ダッシュボードのパス（記録しない） |
-| `dashboard.utcOffsetMinutes` | 540 | 日別集計・Discord の日付の時差 |
+| `dashboard.utcOffsetMinutes` | 540 | 日別集計・Discord・1 日の上限の日付の時差 |
+| `dashboard.sites` | `"self"` | ダッシュボードに出すサイト。`"self"` は自分の siteId だけ、`"all"` は同じ D1 のほかのアプリも |
+| `rateLimit` | `{ "perMinute": 30, "perDay": 1000 }` | 同じ IP・同じカテゴリの記録の上限。`false` で無効 |
 | `ignorePaths` | favicon など | 記録しないパス（完全一致。`/` で終わる項目は前方一致） |
 | `suspiciousPaths` | なし | UA に関係なく記録するパス。サンプルに代表的なものを入れてあります |
 | `disallowPaths` | なし | ボットが来たら disallowed の印。geo.config.json の `aiCrawlers.disallowPaths` と同じ値 |
@@ -262,7 +299,7 @@ npx wrangler secret put CRAWL_DISCORD_WEBHOOK
 
   取得日から 60 日を過ぎると `--check` が ⚠ を出します
 - 記録の対象は Worker を通ったリクエストだけです（上の `run_worker_first` を参照）
-- 記録するたびに D1 に 1 回書き込みます。ボットの多いサイトでは D1 の書き込み件数（無料枠）に注意してください
+- 記録するたびに D1 に書き込みます（上限の数え上げを含め、1 リクエストで数行）。ボットの多いサイトでは D1 の書き込み件数（無料枠）に注意してください
 
 ## 保存先のアダプター
 
@@ -271,9 +308,9 @@ npx wrangler secret put CRAWL_DISCORD_WEBHOOK
 ```js
 {
   kind: "analytics-engine",
-  async write(row) { /* 1 件書く */ },
+  async write(row, { config, now }) { /* 1 件書く（上限は保存先ごとに実装する） */ },
   summary: null,            // 集計できない保存先は null（ダッシュボードは「保存先なし」）
-  async purge(site, before) { return 0; },
+  async purge(site, before, { config, now }) { return 0; },
 }
 ```
 

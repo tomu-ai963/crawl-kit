@@ -22,6 +22,8 @@
    - geo/geo.config.json があれば、aiCrawlers.disallowPaths を disallowPaths にそのまま写す。無ければ robots.txt の Disallow から写す
    - アプリの実在するパスが suspiciousPaths に一致しないか確認する（例: アプリが /config.php を本当に配信しているなら外す）
    - favicon など記録しなくてよい静的ファイルを ignorePaths に入れる
+   - 1 つの D1 をほかのアプリと共有する場合、dashboard.sites は既定の "self" のままにする（全アプリを見る 1 つだけ "all"。決めた内容を報告する）
+   - rateLimit は既定（1 分 30 回・1 日 1000 件）のままでよい。変えるなら理由を報告する
 3. 既存の fetch を withCrawlLog() で包む（既存ルーティングは壊さない）
    - withGeo を使っていれば withCrawlLog(crawlConfig, withGeo(geoConfig, handler)) の順にする
    - 既存の scheduled があれば withCrawlScheduled(crawlConfig, 既存の scheduled) で包む
@@ -41,6 +43,7 @@
   - 普通のブラウザ UA は記録されない
   - /.env へのアクセスが suspicious として記録される
   - /__crawl が Basic 認証付きで表示され、?format=json で JSON が返る
+  - 同じ UA で rateLimit.perMinute を超えて連続アクセスすると、超えた分が JSON の dropped に数えられる
   - 静的アセットを使っている場合、run_worker_first に入れたページ（/ や /llms.txt）を GPTBot で取得して記録される
 - node crawl/crawl-ranges.mjs crawl/crawl-ranges.json --check が通る（既存のテストがあれば、そこに入れてもよい）
 - 既存のテストがすべて通る
