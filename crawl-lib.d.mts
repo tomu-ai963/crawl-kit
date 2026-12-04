@@ -9,8 +9,13 @@ export interface CrawlConfig {
   retentionDays?: number;
   /** D1 の binding 名（既定 CRAWL_DB）。無ければ console に出すだけ */
   storage?: { binding?: string };
-  /** ダッシュボード（既定 /__crawl）と、日別集計の時差（分。既定 540 = 日本） */
-  dashboard?: { path?: string; utcOffsetMinutes?: number };
+  /**
+   * ダッシュボード（既定 /__crawl）・日別集計の時差（分。既定 540 = 日本）・表示するサイト
+   * （"self" = 自分の siteId だけ（既定）/ "all" = 同じ D1 のほかのアプリも切り替えて見られる）
+   */
+  dashboard?: { path?: string; utcOffsetMinutes?: number; sites?: "self" | "all" };
+  /** 同じ IP・同じカテゴリの記録の上限（既定 1 分 30 回・1 日 1000 件）。超えた分は件数だけ数える。false で無効 */
+  rateLimit?: { perMinute?: number; perDay?: number } | false;
   /** 記録しないパス（完全一致。"/" で終わる項目は前方一致） */
   ignorePaths?: string[];
   /** UA に関係なく記録するパス（/.env など。パスのどこかに現れれば一致） */
@@ -106,6 +111,9 @@ export interface Summary {
   unverified: LogRow[];
   disallowed: LogRow[];
   suspicious: LogRow[];
+  /** 上限を超えて記録しなかった件数 */
+  dropped: { total: number; rows: { ip: string | null; category: Category; count: number }[] };
+  /** dashboard.sites が "all" のときだけ、同じ D1 にあるほかの siteId */
   sites: string[];
 }
 export interface Query {
@@ -121,6 +129,8 @@ export const RANGE_SOURCES: Record<string, { url: string; doc: string }>;
 export const BOTS: BotEntry[];
 export const DEFAULTS: Required<Omit<CrawlConfig, "siteId">>;
 export const TABLE: string;
+export const RATE_TABLE: string;
+export const DROPPED_TABLE: string;
 export const INSERT_SQL: string;
 export function detectBot(ua: string | null | undefined): DetectedBot | null;
 export function parseIp(ip: string | null | undefined): { v: 4 | 6; n: bigint } | null;
@@ -139,6 +149,10 @@ export function isDisallowed(c: CrawlConfig, path: string): boolean;
 export function buildRecord(c: CrawlConfig, info: RequestInfo, ranges: RangesSnapshot | null, now?: Date): CrawlRecord | null;
 export function recordParams(r: CrawlRecord): unknown[];
 export function purgeQuery(site: string, before: string, limit?: number): Query;
+export function localDay(date: Date | string | number, offsetMin: number): string;
+export function writeStatements(c: CrawlConfig, row: CrawlRecord, now?: Date): Query[];
+export function purgeAuxQueries(c: CrawlConfig, site: string, now?: Date): Query[];
+export function createMemoryLimiter(c: CrawlConfig): { check(row: CrawlRecord, now?: Date): "ok" | "drop" | "first-drop" };
 export function parseFilters(c: CrawlConfig, params: URLSearchParams | Record<string, string>, now?: Date): Filters;
 export function yesterdayFilters(c: CrawlConfig, now?: Date): Filters & { label: string };
 export function summaryQueries(c: CrawlConfig, f: Filters): Record<string, Query>;

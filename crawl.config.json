@@ -1,9 +1,23 @@
 {
   "siteId": "my-app",
   "retentionDays": 90,
-  "storage": { "binding": "CRAWL_DB" },
-  "dashboard": { "path": "/__crawl", "utcOffsetMinutes": 540 },
-  "ignorePaths": ["/favicon.ico", "/favicon.svg", "/apple-touch-icon.png"],
+  "storage": {
+    "binding": "CRAWL_DB"
+  },
+  "dashboard": {
+    "path": "/__crawl",
+    "utcOffsetMinutes": 540,
+    "sites": "self"
+  },
+  "rateLimit": {
+    "perMinute": 30,
+    "perDay": 1000
+  },
+  "ignorePaths": [
+    "/favicon.ico",
+    "/favicon.svg",
+    "/apple-touch-icon.png"
+  ],
   "suspiciousPaths": [
     "/.env",
     "/.git",
@@ -23,7 +37,16 @@
     "/vendor/phpunit",
     "/actuator"
   ],
-  "disallowPaths": ["/api/", "/admin/", "/app/"],
-  "watchFiles": ["/robots.txt", "/llms.txt", "/llms-full.txt", "/sitemap.xml"],
+  "disallowPaths": [
+    "/api/",
+    "/admin/",
+    "/app/"
+  ],
+  "watchFiles": [
+    "/robots.txt",
+    "/llms.txt",
+    "/llms-full.txt",
+    "/sitemap.xml"
+  ],
   "cron": "17 18 * * *"
 }

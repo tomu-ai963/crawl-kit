@@ -19,9 +19,10 @@ import {
   resolveConfig,
   buildRecord,
   isDashboard,
-  INSERT_SQL,
-  recordParams,
+  writeStatements,
   purgeQuery,
+  purgeAuxQueries,
+  createMemoryLimiter,
   parseFilters,
   yesterdayFilters,
   summaryQueries,
@@ -34,7 +35,7 @@ import {
 import RANGES from "./crawl-ranges.json" with { type: "json" };
 
 // 版の番号（crawl-lib.mjs と同じでなければ、片方だけ差し替えたことになる。crawl-ranges.mjs も crawl-lib.mjs と照合する）
-export const VERSION = "0.1.0";
+export const VERSION = "0.2.0";
 if (LIB_VERSION !== VERSION)
   throw new Error(`crawl-worker.mjs (${VERSION}) と crawl-lib.mjs (${LIB_VERSION}) の版が違います。kit のファイルは丸ごと差し替えてください`);
 
@@ -50,23 +51,26 @@ const SECURITY_HEADERS = {
 };
 
 // ---- 保存先のアダプター ----
-// { kind, write(row), summary(config, filters) | null, purge(site, beforeIso) }
+// { kind, write(row, { config, now }), summary(config, filters) | null, purge(site, beforeIso, { config, now }) }
 // 後から Analytics Engine などを足すときは、この形のオブジェクトを options.store で渡す
 
 /** D1 に保存する */
 export function createD1Store(db) {
   return {
     kind: "d1",
-    async write(row) {
-      await db.prepare(INSERT_SQL).bind(...recordParams(row)).run();
+    // 上限の数え上げ・記録・超過の件数を 1 回の batch（トランザクション）で行う
+    async write(row, { config, now = new Date() } = {}) {
+      const stmts = writeStatements(config ?? { siteId: row.site }, row, now);
+      await db.batch(stmts.map((q) => db.prepare(q.sql).bind(...q.params)));
     },
     async summary(config, f) {
       const queries = Object.entries(summaryQueries(config, f));
       const results = await db.batch(queries.map(([, q]) => db.prepare(q.sql).bind(...q.params)));
       return shapeSummary(f, Object.fromEntries(queries.map(([name], i) => [name, results[i]?.results ?? []])));
     },
-    async purge(site, before) {
+    async purge(site, before, { config, now = new Date() } = {}) {
       let total = 0;
+      if (config) for (const q of purgeAuxQueries(config, site, now)) await db.prepare(q.sql).bind(...q.params).run();
       // 一度に消す件数を絞って繰り返す（D1 の1回の処理を短く保つ）
       for (let i = 0; i < 50; i++) {
         const q = purgeQuery(site, before);
@@ -80,12 +84,17 @@ export function createD1Store(db) {
   };
 }
 
-/** 保存先が無いとき: console に1行ずつ出すだけ（ダッシュボードは「保存先なし」と表示） */
-export function createConsoleStore() {
+/**
+ * 保存先が無いとき: console に1行ずつ出すだけ（ダッシュボードは「保存先なし」と表示）。
+ * limiter（createMemoryLimiter）を渡すと、上限を超えた分は出さない（その分で最初の1回だけ知らせる）
+ */
+export function createConsoleStore(limiter = null) {
   return {
     kind: "console",
-    async write(row) {
-      console.log(`[crawl] ${JSON.stringify(row)}`);
+    async write(row, { now = new Date() } = {}) {
+      const r = limiter ? limiter.check(row, now) : "ok";
+      if (r === "ok") console.log(`[crawl] ${JSON.stringify(row)}`);
+      else if (r === "first-drop") console.log(`[crawl] 上限を超えたため、この IP・カテゴリの記録を止めます（${row.category}）`);
     },
     summary: null,
     async purge() {
@@ -95,9 +104,9 @@ export function createConsoleStore() {
 }
 
 /** env から保存先を決める（D1 の binding があれば D1、無ければ console） */
-export function resolveStore(config, env) {
+export function resolveStore(config, env, limiter = null) {
   const db = env?.[resolveConfig(config).storage.binding];
-  return db && typeof db.prepare === "function" ? createD1Store(db) : createConsoleStore();
+  return db && typeof db.prepare === "function" ? createD1Store(db) : createConsoleStore(limiter);
 }
 
 // ---- ダッシュボード ----
@@ -165,6 +174,8 @@ export function withCrawlLog(config, handler, options = {}) {
   warnings.forEach((w) => console.warn(`[crawl] ⚠ ${w}`));
   const cfg = resolveConfig(config);
   const ranges = options.ranges ?? RANGES;
+  // D1 が無いときの上限（Worker のインスタンスの中だけで数える）
+  const limiter = createMemoryLimiter(cfg);
 
   return async (request, env, ctx) => {
     const { pathname } = new URL(request.url);
@@ -180,10 +191,11 @@ export function withCrawlLog(config, handler, options = {}) {
 
     // 記録（ここで何が起きても応答には影響させない）
     try {
-      const row = buildRecord(cfg, requestInfo(request, error ? 500 : response?.status), ranges, options.now?.() ?? new Date());
+      const now = options.now?.() ?? new Date();
+      const row = buildRecord(cfg, requestInfo(request, error ? 500 : response?.status), ranges, now);
       if (row) {
         const task = Promise.resolve()
-          .then(() => (options.store?.(env) ?? resolveStore(cfg, env)).write(row))
+          .then(() => (options.store?.(env) ?? resolveStore(cfg, env, limiter)).write(row, { config: cfg, now }))
           .catch((e) => console.error("[crawl] 記録に失敗しました", e));
         if (typeof ctx?.waitUntil === "function") ctx.waitUntil(task);
       }
@@ -210,7 +222,7 @@ export async function runCrawlMaintenance(config, env, options = {}) {
   const result = { purged: 0, notified: false };
   try {
     const before = new Date(now.getTime() - cfg.retentionDays * 86400000).toISOString();
-    result.purged = await store.purge(cfg.siteId, before);
+    result.purged = await store.purge(cfg.siteId, before, { config: cfg, now });
   } catch (e) {
     console.error("[crawl] 古い記録の削除に失敗しました", e);
   }

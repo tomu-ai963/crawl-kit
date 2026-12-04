@@ -18,3 +18,23 @@ CREATE TABLE IF NOT EXISTS crawl_log (
 );
 CREATE INDEX IF NOT EXISTS crawl_log_site_ts ON crawl_log (site, ts);
 CREATE INDEX IF NOT EXISTS crawl_log_ts ON crawl_log (ts);
+
+-- 0.2.0 から: 記録の上限（rateLimit）
+-- 同じ siteId・IP・カテゴリの、1 分（bucket = 'm:YYYY-MM-DDTHH:MM'・UTC）と 1 日（'d:YYYY-MM-DD'・設定の時差）の件数
+CREATE TABLE IF NOT EXISTS crawl_rate (
+  site TEXT NOT NULL,
+  ip TEXT NOT NULL,                    -- IP が無いときは ''
+  category TEXT NOT NULL,
+  bucket TEXT NOT NULL,
+  n INTEGER NOT NULL,
+  PRIMARY KEY (site, ip, category, bucket)
+);
+-- 上限を超えて記録しなかった分（行は作らず、日ごとの件数だけ）
+CREATE TABLE IF NOT EXISTS crawl_dropped (
+  site TEXT NOT NULL,
+  day TEXT NOT NULL,                   -- 設定の時差での日付 YYYY-MM-DD
+  ip TEXT NOT NULL,
+  category TEXT NOT NULL,
+  n INTEGER NOT NULL,
+  PRIMARY KEY (site, day, ip, category)
+);

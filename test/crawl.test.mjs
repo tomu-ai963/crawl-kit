@@ -431,16 +431,19 @@ test("renderDashboard: 外から来た文字列（パス・ボット名）はエ
 
 test("parseFilters: 期間・サイト・カテゴリは決まった値だけ受け付ける", () => {
   const now = new Date("2026-12-04T03:00:00Z"); // 日本時間 12:00
-  const f = parseFilters(CONFIG, new URLSearchParams("days=7&site=other-app&category=user"), now);
+  const ALL = { ...CONFIG, dashboard: { ...CONFIG.dashboard, sites: "all" } };
+  const f = parseFilters(ALL, new URLSearchParams("days=7&site=other-app&category=user"), now);
   assert.equal(f.days, 7);
   assert.equal(f.site, "other-app");
   assert.equal(f.category, "user");
   assert.equal(f.since, "2026-11-27T15:00:00.000Z", "日本時間 11/28 0:00 から");
-  const bad = parseFilters(CONFIG, new URLSearchParams("days=99999&site=';drop&category=x"), now);
+  const bad = parseFilters(ALL, new URLSearchParams("days=99999&site=';drop&category=x"), now);
   assert.equal(bad.days, 90, "retentionDays を超えない");
   assert.equal(bad.site, "test-app");
   assert.equal(bad.category, "");
-  assert.equal(parseFilters(CONFIG, new URLSearchParams("site=*"), now).site, "*");
+  assert.equal(parseFilters(ALL, new URLSearchParams("site=*"), now).site, "*");
+  // 既定（dashboard.sites: "self"）は、何を指定しても自分の siteId
+  for (const q of ["site=*", "site=other-app", ""]) assert.equal(parseFilters(CONFIG, new URLSearchParams(q), now).site, "test-app", q);
   const y = yesterdayFilters(CONFIG, now);
   assert.equal(y.label, "2026-12-03");
   assert.equal(y.since, "2026-12-02T15:00:00.000Z");
@@ -486,7 +489,7 @@ test("D1: INSERT・集計クエリ・JSON のダッシュボード", { skip: !sq
   assert.equal(s.suspicious[0].path, "/.env");
   assert.equal(s.userPaths[0].bot, "Claude-User");
   assert.ok(!s.paths.some((p) => p.path === "/.env"), "よく読まれたパスに suspicious は入れない");
-  assert.deepEqual(s.sites, ["test-app"]);
+  assert.deepEqual(s.sites, [], "既定（self）ではほかのサイトの一覧を出さない");
 
   const onlyUser = await store.summary(CONFIG, parseFilters(CONFIG, new URLSearchParams("days=7&category=user"), clock));
   assert.equal(onlyUser.total, 1);
@@ -622,6 +625,166 @@ test("crawl-ranges: 取得に失敗した分は前回の分を残し、終了コ
   const written = JSON.parse(readFileSync(file, "utf8"));
   assert.deepEqual(checkRanges(written).errors, []);
   assert.throws(() => extractPrefixes({ prefixes: [{ ipv4Prefix: "999.0.0.0/8" }] }), /CIDR/);
+});
+
+
+// ---- 0.2.0: セキュリティの確認 ----
+const XSS_UA = '<script>alert("ua")</script><img src=x onerror=alert(1)>';
+
+test("XSS: <script> 入りの UA・パス・国・IP はダッシュボードでエスケープされ、生の UA は保存しない", { skip: !sqlite && "node:sqlite がない" }, async () => {
+  const db = fakeD1();
+  const env = { CRAWL_DB: db, CRAWL_TOKEN: TOKEN };
+  const fetch = withCrawlLog(CONFIG, () => new Response("ok"), { ranges: RANGES });
+  const send = async (path, opts) => {
+    const ctx = ctxSpy();
+    await fetch(req(path, opts), env, ctx);
+    await ctx.settle();
+  };
+  // UA だけで other-bot と判定される（ブラウザの形をしていない）
+  await send("/", { ua: XSS_UA });
+  await send("/", { ua: `EvilBot/1.0 ${XSS_UA}` });
+  await send("/.env", { ua: `Mozilla/5.0 ${XSS_UA}`, ip: '"><script>alert("ip")</script>', country: "<b>" });
+  // URL に入らない文字を含む path は、組み込み先が buildRecord を直接呼んだ場合を想定して直接入れる
+  db.raw
+    .prepare("INSERT INTO crawl_log (ts, site, path, method, status, bot, category, verify, suspicious, ip, country) VALUES (?, 'test-app', ?, 'GET', 404, ?, 'other-bot', 'unverified', 1, ?, ?)")
+    .run(new Date().toISOString(), '/"><script>alert("path")</script>', '<script>alert("bot")</script>', "<i>ip</i>", "<u>");
+
+  const rows = db.raw.prepare("SELECT * FROM crawl_log").all();
+  for (const r of rows.slice(0, 3)) {
+    assert.ok(!/[<>"]/.test(r.bot ?? ""), `ボット名に記号が残っている: ${r.bot}`);
+    assert.ok(!JSON.stringify(r).includes("alert(\\\"ua\\\")"), "生の UA が保存されている");
+  }
+  assert.equal(rows[2].ip, null, "IP として正しくない値は保存しない");
+  assert.equal(rows[2].country, null, "国コードとして正しくない値は保存しない");
+
+  const html = await (await fetch(req("/__crawl?days=1", { auth: basic("crawl", TOKEN) }), env, ctxSpy())).text();
+  for (const bad of ["<script>alert", "<img src=x", "<b>", "<i>ip", "<u>", '"><script']) assert.ok(!html.includes(bad), `エスケープされていない: ${bad}`);
+  assert.match(html, /&lt;script&gt;alert\(&quot;path&quot;\)/);
+  assert.match(html, /&lt;script&gt;alert\(&quot;bot&quot;\)/);
+  assert.match(html, /EvilBot/);
+  // 本文にスクリプトは自前のものも含めて1つも無い（CSP も default-src 'none'）
+  assert.ok(!/<script/i.test(html));
+});
+
+test("XSS: 検出したボット名は英数字と . _ - だけになる", () => {
+  for (const ua of [XSS_UA, `${XSS_UA}Bot/1.0`, `x<svg/onload=alert(1)>bot/2`, `curl/8 ${XSS_UA}`, `"'><bot/1`]) {
+    const b = detectBot(ua);
+    if (b) assert.match(b.name, /^[\w.-]+$/, `${ua} → ${b.name}`);
+  }
+});
+
+test("path: クエリ文字列とフラグメントは保存しない", async () => {
+  const r = buildRecord(CONFIG, { path: "/a/b?token=secret&mail=x@example.com#frag", ua: UA.gptbot }, RANGES);
+  assert.equal(r.path, "/a/b");
+  assert.equal(buildRecord(CONFIG, { path: "/x#only-frag", ua: UA.gptbot }, RANGES).path, "/x");
+  assert.equal(buildRecord(CONFIG, { path: "?q=1", ua: UA.gptbot }, RANGES).path, "/");
+  const mem = memoryStore();
+  const fetch = withCrawlLog(CONFIG, () => new Response("ok"), { ranges: RANGES, store: mem.store });
+  const ctx = ctxSpy();
+  await fetch(new Request("https://app.example.dev/p?api_key=abc#x", { headers: { "user-agent": UA.gptbot } }), {}, ctx);
+  await ctx.settle();
+  assert.equal(mem.rows[0].path, "/p");
+  assert.ok(!JSON.stringify(mem.rows).includes("api_key"));
+});
+
+test("上限: 同じ IP・同じカテゴリは 1 分の上限を超えると行を作らず件数だけ数える", { skip: !sqlite && "node:sqlite がない" }, async () => {
+  const db = fakeD1();
+  const env = { CRAWL_DB: db, CRAWL_TOKEN: TOKEN };
+  const cfg = { ...CONFIG, rateLimit: { perMinute: 3, perDay: 5 } };
+  let clock = new Date("2026-12-04T01:00:10Z");
+  const fetch = withCrawlLog(cfg, () => new Response("ok"), { ranges: RANGES, now: () => clock });
+  const send = async (path, opts) => {
+    const ctx = ctxSpy();
+    const res = await fetch(req(path, opts), env, ctx);
+    await ctx.settle();
+    assert.equal(res.status, 200, "上限を超えても応答は変わらない");
+  };
+  for (let i = 0; i < 5; i++) await send(`/p${i}`, { ua: UA.gptbot, ip: "203.0.113.1" });
+  await send("/q", { ua: UA.gptbot, ip: "203.0.113.2" }); // 別の IP は別に数える
+  await send("/q", { ua: UA.claudeUser, ip: "203.0.113.1" }); // 別のカテゴリ（user）も別
+  const count = () => db.raw.prepare("SELECT COUNT(*) AS n FROM crawl_log").get().n;
+  const dropped = () => db.raw.prepare("SELECT ip, category, n FROM crawl_dropped ORDER BY ip").all().map((x) => `${x.ip} ${x.category} ${x.n}`);
+  assert.equal(count(), 3 + 1 + 1);
+  assert.deepEqual(dropped(), ["203.0.113.1 training 2"]);
+
+  // 次の分には 1 分の上限は戻るが、1 日の上限（5）で止まる
+  clock = new Date("2026-12-04T01:01:10Z");
+  for (let i = 0; i < 4; i++) await send(`/r${i}`, { ua: UA.gptbot, ip: "203.0.113.1" });
+  assert.equal(count(), 5 + 2, "1 日 5 件まで");
+  assert.deepEqual(dropped(), ["203.0.113.1 training 4"]);
+
+  const json = await (await fetch(req("/__crawl?format=json&days=1", { auth: basic("crawl", TOKEN) }), env, ctxSpy())).json();
+  assert.equal(json.dropped.total, 4);
+  assert.deepEqual(json.dropped.rows, [{ ip: "203.0.113.1", category: "training", count: 4 }]);
+  const html = await (await fetch(req("/__crawl?days=1", { auth: basic("crawl", TOKEN) }), env, ctxSpy())).text();
+  assert.match(html, /上限を超えて記録しなかった分（4 件）/);
+
+  // 保持期間の削除で、数え上げの古い行と超過の古い件数も消える
+  db.raw.prepare("INSERT INTO crawl_dropped (site, day, ip, category, n) VALUES ('test-app', '2026-01-01', '', 'training', 9)").run();
+  db.raw.prepare("INSERT INTO crawl_dropped (site, day, ip, category, n) VALUES ('other-app', '2026-01-01', '', 'training', 9)").run();
+  await runCrawlMaintenance(cfg, env, { now: () => new Date("2026-12-07T00:00:00Z") });
+  assert.equal(db.raw.prepare("SELECT COUNT(*) AS n FROM crawl_rate WHERE site = 'test-app'").get().n, 0, "2 日より前の数え上げは消える");
+  assert.deepEqual(db.raw.prepare("SELECT site, day FROM crawl_dropped WHERE day = '2026-01-01'").all().map((x) => x.site), ["other-app"]);
+});
+
+test("上限: rateLimit: false なら上限なし・設定の誤りはエラー", { skip: !sqlite && "node:sqlite がない" }, async () => {
+  const db = fakeD1();
+  const cfg = { ...CONFIG, rateLimit: false };
+  const fetch = withCrawlLog(cfg, () => new Response("ok"), { ranges: RANGES });
+  for (let i = 0; i < 40; i++) {
+    const ctx = ctxSpy();
+    await fetch(req("/", { ua: UA.gptbot }), { CRAWL_DB: db }, ctx);
+    await ctx.settle();
+  }
+  assert.equal(db.raw.prepare("SELECT COUNT(*) AS n FROM crawl_log").get().n, 40);
+  assert.equal(checkConfig({ ...CONFIG, rateLimit: { perMinute: 0 } }).errors.length, 1);
+  assert.equal(checkConfig({ ...CONFIG, rateLimit: "x" }).errors.length, 1);
+  assert.equal(checkConfig({ ...CONFIG, dashboard: { sites: "others" } }).errors.length, 1);
+});
+
+test("上限: D1 が無いときは Worker のメモリ内で数え、超えた分は console に出さない", async (t) => {
+  const logs = t.mock.method(console, "log", () => {});
+  const cfg = { ...CONFIG, rateLimit: { perMinute: 2, perDay: 100 } };
+  const now = new Date("2026-12-04T01:00:00Z");
+  const fetch = withCrawlLog(cfg, () => new Response("ok"), { ranges: RANGES, now: () => now });
+  for (let i = 0; i < 6; i++) {
+    const ctx = ctxSpy();
+    await fetch(req("/", { ua: UA.gptbot }), {}, ctx);
+    await ctx.settle();
+  }
+  const lines = logs.mock.calls.map((c) => String(c.arguments[0]));
+  assert.equal(lines.filter((l) => l.startsWith("[crawl] {")).length, 2);
+  assert.equal(lines.filter((l) => l.includes("上限を超えた")).length, 1, "知らせるのは最初の1回だけ");
+});
+
+test("複数アプリで共有: 既定（self）は ?site= を付けても自分の siteId だけ、all なら切り替えられる", { skip: !sqlite && "node:sqlite がない" }, async () => {
+  const db = fakeD1();
+  const ins = db.raw.prepare("INSERT INTO crawl_log (ts, site, path, method, status, bot, category, verify) VALUES (?, ?, ?, 'GET', 200, 'GPTBot', 'training', 'unknown')");
+  const ts = new Date().toISOString();
+  ins.run(ts, "test-app", "/mine");
+  ins.run(ts, "secret-app", "/theirs");
+  db.raw.prepare("INSERT INTO crawl_dropped (site, day, ip, category, n) VALUES ('secret-app', ?, '203.0.113.9', 'training', 7)").run(ts.slice(0, 10));
+  const env = { CRAWL_DB: db, CRAWL_TOKEN: TOKEN };
+  const get = async (cfg, q) => {
+    const fetch = withCrawlLog(cfg, () => new Response("ok"), { ranges: RANGES });
+    const res = await fetch(req(`/__crawl?${q}`, { auth: basic("crawl", TOKEN) }), env, ctxSpy());
+    return res.text();
+  };
+  for (const q of ["format=json", "format=json&site=*", "format=json&site=secret-app", "site=*", "site=secret-app"]) {
+    const body = await get(CONFIG, q);
+    assert.ok(!body.includes("secret-app") && !body.includes("/theirs"), `self なのにほかのサイトが見える: ${q}`);
+    assert.ok(body.includes("/mine"), q);
+  }
+  assert.ok(!(await get(CONFIG, "")).includes('name="site"'), "self ではサイトの選択肢を出さない");
+
+  const ALL = { ...CONFIG, dashboard: { ...CONFIG.dashboard, sites: "all" } };
+  const all = JSON.parse(await get(ALL, "format=json&site=*"));
+  assert.equal(all.total, 2);
+  assert.deepEqual(all.sites, ["secret-app", "test-app"]);
+  assert.equal(all.dropped.total, 7);
+  const other = JSON.parse(await get(ALL, "format=json&site=secret-app"));
+  assert.deepEqual(other.paths.map((p) => p.path), ["/theirs"]);
+  assert.match(await get(ALL, ""), /name="site"/);
 });
 
 // ---- 版 ----

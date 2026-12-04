@@ -1,6 +1,6 @@
 // Crawl Kit — 判定・検証・集計・ダッシュボード HTML（Node / Cloudflare Workers 共通・依存なし・副作用なし）
 // 版の番号。組み込み先のテストで照合すると、コピー元（kit 本体）とのずれに気づける
-export const VERSION = "0.1.0";
+export const VERSION = "0.2.0";
 
 // ---- カテゴリ ----
 // training      … 学習用のクローラー
@@ -317,7 +317,10 @@ export function extractPrefixes(json) {
 export const DEFAULTS = {
   retentionDays: 90,
   storage: { binding: "CRAWL_DB" },
-  dashboard: { path: "/__crawl", utcOffsetMinutes: 540 },
+  // sites: "self" … 自分の siteId だけを表示（既定）/ "all" … 同じ D1 を共有するほかのアプリも切り替えて見られる
+  dashboard: { path: "/__crawl", utcOffsetMinutes: 540, sites: "self" },
+  // 同じ IP・同じカテゴリの記録の上限。超えた分は行を作らず、件数だけ数える。false で無効
+  rateLimit: { perMinute: 30, perDay: 1000 },
   ignorePaths: ["/favicon.ico", "/favicon.svg", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"],
   suspiciousPaths: [],
   disallowPaths: [],
@@ -332,6 +335,7 @@ export function resolveConfig(c) {
     ...c,
     storage: { ...DEFAULTS.storage, ...c.storage },
     dashboard: { ...DEFAULTS.dashboard, ...c.dashboard },
+    rateLimit: c.rateLimit === false ? false : { ...DEFAULTS.rateLimit, ...c.rateLimit },
   };
 }
 
@@ -349,6 +353,15 @@ export function checkConfig(c) {
     errors.push('dashboard.path は "/" で始まるパスにしてください（"/" だけは不可）');
   if (d.utcOffsetMinutes != null && !(Number.isInteger(d.utcOffsetMinutes) && Math.abs(d.utcOffsetMinutes) <= 14 * 60))
     errors.push("dashboard.utcOffsetMinutes は -840〜840 の整数にしてください（日本は 540）");
+  if (d.sites != null && !["self", "all"].includes(d.sites)) errors.push('dashboard.sites は "self"（自分の siteId だけ）か "all" にしてください');
+  if (c.rateLimit != null && c.rateLimit !== false) {
+    if (typeof c.rateLimit !== "object") errors.push("rateLimit は { perMinute, perDay } か false にしてください");
+    else
+      for (const [key, max] of [["perMinute", 100000], ["perDay", 10000000]]) {
+        const v = c.rateLimit[key];
+        if (v != null && !(Number.isInteger(v) && v >= 1 && v <= max)) errors.push(`rateLimit.${key} は 1〜${max} の整数にしてください`);
+      }
+  }
   for (const key of ["ignorePaths", "suspiciousPaths", "disallowPaths", "watchFiles"]) {
     if (c[key] == null) continue;
     if (!Array.isArray(c[key])) errors.push(`${key} は配列にしてください`);
@@ -405,7 +418,8 @@ export function isDisallowed(c, path) {
  * info: { method, path, ua, ip, country, status }, ranges: crawl-ranges.json の中身, now: Date
  */
 export function buildRecord(c, info, ranges, now = new Date()) {
-  const path = String(info.path ?? "/").slice(0, 512);
+  // クエリ文字列とフラグメントは保存しない（トークンやメールアドレスが入っていることがある）
+  const path = String(info.path ?? "/").split(/[?#]/)[0].slice(0, 512) || "/";
   if (isDashboard(c, path) || isIgnored(c, path)) return null;
   const bot = detectBot(info.ua);
   const suspicious = isSuspicious(c, path);
@@ -422,8 +436,9 @@ export function buildRecord(c, info, ranges, now = new Date()) {
     disallowed: bot && isDisallowed(c, path) ? 1 : 0,
     suspicious: suspicious ? 1 : 0,
     // 人間のアクセスはここに来ない（上で null を返す）。IP はボットと suspicious のときだけ残る
-    ip: info.ip ? String(info.ip).slice(0, 64) : null,
-    country: info.country ? String(info.country).slice(0, 8) : null,
+    // IP と国は、形式が正しいものだけ残す（ヘッダーは偽装できる環境もあるため）
+    ip: info.ip && parseIp(info.ip) ? String(info.ip).trim().slice(0, 64) : null,
+    country: /^[A-Z0-9]{2}$/i.test(String(info.country ?? "")) ? String(info.country).toUpperCase() : null,
   };
 }
 
@@ -440,7 +455,95 @@ export function purgeQuery(site, before, limit = 5000) {
   };
 }
 
+export const RATE_TABLE = "crawl_rate";
+export const DROPPED_TABLE = "crawl_dropped";
 const DAY = 86400000;
+
+/** その地域の日付（YYYY-MM-DD） */
+export function localDay(date, offsetMin) {
+  return new Date(new Date(date).getTime() + offsetMin * 60000).toISOString().slice(0, 10);
+}
+
+/**
+ * 1 件を記録する SQL（D1 の batch で 1 回のトランザクションとして実行する）。
+ * rateLimit があるときは、同じ siteId・IP・カテゴリについて
+ *   1 分の上限 … その分に来た回数（perMinute を超えた分は記録しない）
+ *   1 日の上限 … その日に記録した件数（perDay に達したら、その日はもう記録しない）
+ * で判定し、上限以内のときだけ crawl_log に入れる。上限を超えた分は crawl_dropped にその日の件数だけ数える（行は作らない）。
+ * 判定の条件は 1 分の数え上げのあとで変わらないよう、1 日の数え上げは最後に行う
+ */
+export function writeStatements(c, row, now = new Date()) {
+  const cfg = resolveConfig(c);
+  if (!cfg.rateLimit) return [{ sql: INSERT_SQL, params: recordParams(row) }];
+  const { perMinute, perDay } = cfg.rateLimit;
+  const ip = row.ip ?? "";
+  const minute = `m:${new Date(now).toISOString().slice(0, 16)}`;
+  const day = localDay(now, cfg.dashboard.utcOffsetMinutes);
+  const dayKey = `d:${day}`;
+  const key = [row.site, ip, row.category];
+  const upsert = `INSERT INTO ${RATE_TABLE} (site, ip, category, bucket, n) VALUES (?, ?, ?, ?, 1) ON CONFLICT (site, ip, category, bucket) DO UPDATE SET n = n + 1`;
+  const count = `COALESCE((SELECT n FROM ${RATE_TABLE} WHERE site = ? AND ip = ? AND category = ? AND bucket = ?), 0)`;
+  const within = `${count} <= ? AND ${count} < ?`;
+  const withinParams = [...key, minute, perMinute, ...key, dayKey, perDay];
+  const cols = "ts, site, path, method, status, bot, category, verify, disallowed, suspicious, ip, country";
+  return [
+    { sql: upsert, params: [...key, minute] },
+    { sql: `INSERT INTO ${TABLE} (${cols}) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${within}`, params: [...recordParams(row), ...withinParams] },
+    {
+      sql: `INSERT INTO ${DROPPED_TABLE} (site, day, ip, category, n) SELECT ?, ?, ?, ?, 1 WHERE NOT (${within}) ON CONFLICT (site, day, ip, category) DO UPDATE SET n = n + 1`,
+      params: [row.site, day, ip, row.category, ...withinParams],
+    },
+    {
+      sql: `INSERT INTO ${RATE_TABLE} (site, ip, category, bucket, n) SELECT ?, ?, ?, ?, 1 WHERE ${within} ON CONFLICT (site, ip, category, bucket) DO UPDATE SET n = n + 1`,
+      params: [...key, dayKey, ...withinParams],
+    },
+  ];
+}
+
+/** 上限の数え上げと、超過の件数の古い行を消す SQL（自分の siteId だけ） */
+export function purgeAuxQueries(c, site, now = new Date()) {
+  const cfg = resolveConfig(c);
+  const twoDaysAgo = new Date(new Date(now).getTime() - 2 * DAY);
+  const keepFrom = localDay(new Date(now).getTime() - cfg.retentionDays * DAY, cfg.dashboard.utcOffsetMinutes);
+  return [
+    // 1 分・1 日の数え上げは、2 日より前のものは使わない
+    {
+      sql: `DELETE FROM ${RATE_TABLE} WHERE site = ? AND ((bucket LIKE 'm:%' AND bucket < ?) OR (bucket LIKE 'd:%' AND bucket < ?))`,
+      params: [site, `m:${twoDaysAgo.toISOString().slice(0, 16)}`, `d:${localDay(twoDaysAgo, cfg.dashboard.utcOffsetMinutes)}`],
+    },
+    { sql: `DELETE FROM ${DROPPED_TABLE} WHERE site = ? AND day < ?`, params: [site, keepFrom] },
+  ];
+}
+
+/**
+ * D1 が無いとき（console に出すだけ）の上限。Worker の 1 つのインスタンスの中だけで数える。
+ * check(row, now) は "ok" / "drop"（その分で最初の超過は "first-drop"）を返す
+ */
+export function createMemoryLimiter(c) {
+  const cfg = resolveConfig(c);
+  const counts = new Map();
+  return {
+    check(row, now = new Date()) {
+      if (!cfg.rateLimit) return "ok";
+      const base = `${row.site}|${row.ip ?? ""}|${row.category}`;
+      const minute = `${base}|m:${new Date(now).toISOString().slice(0, 16)}`;
+      const day = `${base}|d:${localDay(now, cfg.dashboard.utcOffsetMinutes)}`;
+      if (counts.size > 10000) counts.clear(); // メモリを使いすぎない
+      // 1 分は来た回数、1 日は記録した件数（writeStatements と同じ数え方）
+      const m = (counts.get(minute) ?? 0) + 1;
+      const d = counts.get(day) ?? 0;
+      counts.set(minute, m);
+      if (m <= cfg.rateLimit.perMinute && d < cfg.rateLimit.perDay) {
+        counts.set(day, d + 1);
+        return "ok";
+      }
+      const dropKey = `${base}|drop:${m > cfg.rateLimit.perMinute ? minute : day}`;
+      const first = !counts.has(dropKey);
+      counts.set(dropKey, 1);
+      return first ? "first-drop" : "drop";
+    },
+  };
+}
 
 /** 「その地域の今日の 0 時」を UTC の Date で */
 function localMidnight(now, offsetMin) {
@@ -460,8 +563,9 @@ export function parseFilters(c, params, now = new Date()) {
   let days = parseInt(get("days"), 10);
   if (!Number.isFinite(days) || days < 1) days = 7;
   days = Math.min(days, cfg.retentionDays, 3650);
+  // dashboard.sites が "all" のときだけ、ほかの siteId と "*"（全サイト）を受け付ける。既定（"self"）は常に自分の siteId
   const siteRaw = get("site");
-  const site = siteRaw === "*" ? "*" : /^[a-z0-9][a-z0-9._-]{0,63}$/i.test(siteRaw) ? siteRaw : cfg.siteId;
+  const site = cfg.dashboard.sites !== "all" ? cfg.siteId : siteRaw === "*" ? "*" : /^[a-z0-9][a-z0-9._-]{0,63}$/i.test(siteRaw) ? siteRaw : cfg.siteId;
   const cat = get("category");
   const category = CATEGORIES.includes(cat) ? cat : "";
   const offset = cfg.dashboard.utcOffsetMinutes;
@@ -519,7 +623,23 @@ export function summaryQueries(c, f) {
     unverified: q(list, ["verify = 'unverified'"]),
     disallowed: q(list, ["disallowed = 1"]),
     suspicious: q(list, ["suspicious = 1"]),
-    sites: { sql: `SELECT DISTINCT site FROM ${TABLE} WHERE ts >= ? ORDER BY site LIMIT 100`, params: [f.since] },
+    ...droppedQueries(f),
+    // ほかのアプリの siteId は、dashboard.sites が "all" のときだけ一覧にする
+    ...(cfg.dashboard.sites === "all" ? { sites: { sql: `SELECT DISTINCT site FROM ${TABLE} WHERE ts >= ? ORDER BY site LIMIT 100`, params: [f.since] } } : {}),
+  };
+}
+
+/** 上限を超えて記録しなかった件数（日付はその地域の日付） */
+function droppedQueries(f) {
+  const where = ["day >= ?"];
+  const params = [localDay(f.since, f.utcOffsetMinutes)];
+  if (f.until) where.push("day < ?"), params.push(localDay(f.until, f.utcOffsetMinutes));
+  if (f.site && f.site !== "*") where.push("site = ?"), params.push(f.site);
+  if (f.category) where.push("category = ?"), params.push(f.category);
+  const w = "WHERE " + where.join(" AND ");
+  return {
+    droppedTotal: { sql: `SELECT COALESCE(SUM(n), 0) AS n FROM ${DROPPED_TABLE} ${w}`, params },
+    dropped: { sql: `SELECT ip, category, SUM(n) AS n FROM ${DROPPED_TABLE} ${w} GROUP BY ip, category ORDER BY n DESC LIMIT 50`, params: [...params] },
   };
 }
 
@@ -547,6 +667,10 @@ export function shapeSummary(f, rows) {
     unverified: r("unverified"),
     disallowed: r("disallowed"),
     suspicious: r("suspicious"),
+    dropped: {
+      total: r("droppedTotal")[0]?.n ?? 0,
+      rows: r("dropped").map((x) => ({ ip: x.ip || null, category: x.category, count: x.n })),
+    },
     sites: r("sites").map((x) => x.site),
   };
 }
@@ -614,11 +738,15 @@ export function renderDashboard(c, summary, f, { notice = "" } = {}) {
     const p = new URLSearchParams({ days: String(f.days), site: f.site, ...(f.category ? { category: f.category } : {}), ...extra });
     return esc(`${cfg.dashboard.path}?${p}`);
   };
-  const sites = [...new Set([cfg.siteId, ...(summary?.sites ?? []), ...(f.site !== "*" ? [f.site] : [])])];
   const option = (value, label, selected) => `<option value="${esc(value)}"${selected ? " selected" : ""}>${esc(label)}</option>`;
+  const sites = [...new Set([cfg.siteId, ...(summary?.sites ?? []), ...(f.site !== "*" ? [f.site] : [])])];
+  const siteSelect =
+    cfg.dashboard.sites === "all"
+      ? `<label>サイト <select name="site">${option("*", "すべて", f.site === "*")}${sites.map((s) => option(s, s, s === f.site)).join("")}</select></label>`
+      : "";
   const form = `<form method="get" action="${esc(cfg.dashboard.path)}" class="filters">
 <label>期間 <select name="days">${DAYS_CHOICES.filter((d) => d <= cfg.retentionDays).map((d) => option(d, d === 1 ? "今日" : `${d} 日`, d === f.days)).join("")}</select></label>
-<label>サイト <select name="site">${option("*", "すべて", f.site === "*")}${sites.map((s) => option(s, s, s === f.site)).join("")}</select></label>
+${siteSelect}
 <label>カテゴリ <select name="category">${option("", "すべて", !f.category)}${CATEGORIES.map((k) => option(k, CATEGORY_LABELS[k], k === f.category)).join("")}</select></label>
 <button type="submit">絞り込む</button>
 </form>`;
@@ -658,7 +786,11 @@ export function renderDashboard(c, summary, f, { notice = "" } = {}) {
     )}</section>
 <section><h2>名乗りが IP と合わない（unverified）</h2><p class="hint">公開されている IP 範囲の外から来ています。UA の偽装の可能性があります（範囲が古いと正規のものも混じります）。</p>${table(logHead, logRows(s.unverified))}</section>
 <section><h2>robots.txt で止めたパスに来たボット（disallowed）</h2><p class="hint">利用者の依頼で取得するボット（user）は robots.txt を守らない場合があると各社が明記しています。</p>${table(logHead, logRows(s.disallowed))}</section>
-<section><h2>脆弱性スキャン（suspicious）</h2>${table(logHead, logRows(s.suspicious))}</section>`;
+<section><h2>脆弱性スキャン（suspicious）</h2>${table(logHead, logRows(s.suspicious))}</section>
+<section><h2>上限を超えて記録しなかった分（${esc(s.dropped?.total ?? 0)} 件）</h2><p class="hint">同じ IP・同じカテゴリの記録が上限（rateLimit）を超えた分は、行を作らず件数だけ数えています。</p>${table(
+      ["IP", "カテゴリ", "件数"],
+      (s.dropped?.rows ?? []).map((d) => [esc(d.ip ?? ""), catTag(d.category), esc(d.count)]),
+    )}</section>`;
   }
 
   return `<!DOCTYPE html>
@@ -717,5 +849,6 @@ export function buildDigest(c, summary, label) {
     s.suspicious.length && `suspicious ${s.suspicious.length}`,
   ].filter(Boolean);
   if (warn.length) lines.push(`⚠ ${warn.join(" / ")}（各 50 件まで）`);
+  if (s.dropped?.total) lines.push(`上限を超えて記録しなかった分: ${s.dropped.total} 件`);
   return lines.join("\n").replace(/[`@]/g, "").slice(0, 1900);
 }
