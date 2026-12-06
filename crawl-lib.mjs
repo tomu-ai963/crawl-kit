@@ -1,6 +1,6 @@
 // Crawl Kit — 判定・検証・集計・ダッシュボード HTML（Node / Cloudflare Workers 共通・依存なし・副作用なし）
 // 版の番号。組み込み先のテストで照合すると、コピー元（kit 本体）とのずれに気づける
-export const VERSION = "0.2.0";
+export const VERSION = "0.3.0";
 
 // ---- カテゴリ ----
 // training      … 学習用のクローラー
@@ -322,6 +322,9 @@ export const DEFAULTS = {
   // 同じ IP・同じカテゴリの記録の上限。超えた分は行を作らず、件数だけ数える。false で無効
   rateLimit: { perMinute: 30, perDay: 1000 },
   ignorePaths: ["/favicon.ico", "/favicon.svg", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"],
+  // 記録しないボット（判定したボット名と大文字小文字を区別せず完全一致）。自分の死活監視など。
+  // suspiciousPaths へのアクセスは、このボットでも記録する（UA は偽装できるため）
+  ignoreBots: [],
   suspiciousPaths: [],
   disallowPaths: [],
   watchFiles: ["/robots.txt", "/llms.txt", "/llms-full.txt", "/sitemap.xml"],
@@ -370,6 +373,15 @@ export function checkConfig(c) {
         if (typeof p !== "string" || !p.startsWith("/")) errors.push(`${key}[${i}] は "/" で始めてください`);
       });
   }
+  if (c.ignoreBots != null) {
+    if (!Array.isArray(c.ignoreBots)) errors.push("ignoreBots は配列にしてください");
+    else
+      c.ignoreBots.forEach((b, i) => {
+        // ボット名は英数字と . _ - だけに絞って判定する（detectBot の cleanName）ので、それ以外の文字は一致しない
+        if (typeof b !== "string" || !/^[\w.-]{1,40}$/.test(b))
+          errors.push(`ignoreBots[${i}] はダッシュボードに出るボット名（英数字・. _ - の 40 文字以内）にしてください`);
+      });
+  }
   if (c.cron != null && typeof c.cron !== "string") errors.push("cron は文字列にしてください（wrangler の triggers.crons と同じ値）");
   if (errors.length) return { errors, warnings };
   if (/^(example|my-app)$/.test(c.siteId)) warnings.push("siteId がサンプルのままです");
@@ -383,6 +395,13 @@ const lower = (s) => String(s).toLowerCase();
 /** ignorePaths: 完全一致（"/" で終わる項目は前方一致） */
 export function isIgnored(c, path) {
   return (c.ignorePaths ?? []).some((p) => (p.endsWith("/") ? path.startsWith(p) : path === p));
+}
+
+/** ignoreBots: 判定したボット名と完全一致（大文字小文字は区別しない） */
+export function isIgnoredBot(c, botName) {
+  if (!botName) return false;
+  const name = lower(botName);
+  return (c.ignoreBots ?? []).some((b) => lower(b) === name);
 }
 
 /** ダッシュボードのパス（末尾の "/" は同じ扱い） */
@@ -414,7 +433,8 @@ export function isDisallowed(c, path) {
 }
 
 /**
- * 1 件のリクエストを記録用の行にする。記録しないもの（人間・ダッシュボード・ignorePaths）は null。
+ * 1 件のリクエストを記録用の行にする。記録しないもの（人間・ダッシュボード・ignorePaths・ignoreBots）は null。
+ * ignoreBots のボットでも、suspiciousPaths へのアクセスは記録する（名乗りを偽装した記録逃れを防ぐ）。
  * info: { method, path, ua, ip, country, status }, ranges: crawl-ranges.json の中身, now: Date
  */
 export function buildRecord(c, info, ranges, now = new Date()) {
@@ -424,6 +444,7 @@ export function buildRecord(c, info, ranges, now = new Date()) {
   const bot = detectBot(info.ua);
   const suspicious = isSuspicious(c, path);
   if (!bot && !suspicious) return null;
+  if (!suspicious && isIgnoredBot(c, bot.name)) return null;
   return {
     ts: now.toISOString(),
     site: c.siteId,

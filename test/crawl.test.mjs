@@ -279,6 +279,48 @@ test("buildRecord: ボットは IP・国つきで記録、ブラウザ UA の su
   assert.equal(buildRecord(CONFIG, { path: "/favicon.ico", ua: UA.gptbot }, RANGES), null, "ignorePaths は記録しない");
 });
 
+// ---- 0.3.0: ignoreBots ----
+test("ignoreBots: 名前が一致したボットは記録しない（大文字小文字は区別しない・完全一致）", () => {
+  const c = { ...CONFIG, ignoreBots: ["Watchdog"] };
+  const ua = "watchdog (+https://github.com/example/watchdog)";
+  assert.equal(detectBot(ua).name, "watchdog", "UA からボット名が取れる前提");
+  assert.equal(buildRecord(c, { path: "/", ua, ip: "203.0.113.9" }, RANGES), null);
+  assert.equal(buildRecord(c, { path: "/api/me", ua, ip: "203.0.113.9" }, RANGES), null, "disallowPaths でも記録しない");
+  // 前方一致・部分一致では外さない
+  assert.ok(buildRecord(c, { path: "/", ua: "watchdog2 (+https://example.com)", ip: "203.0.113.9" }, RANGES));
+  assert.ok(buildRecord(c, { path: "/", ua: "my-watchdog (+https://example.com)", ip: "203.0.113.9" }, RANGES));
+  // ほかのボットは今までどおり
+  assert.ok(buildRecord(c, { path: "/", ua: UA.gptbot, ip: "203.0.113.9" }, RANGES));
+  // 既定（ignoreBots なし）では記録する
+  assert.ok(buildRecord(CONFIG, { path: "/", ua, ip: "203.0.113.9" }, RANGES));
+});
+
+test("ignoreBots: suspiciousPaths へのアクセスは記録する（名乗りの偽装で記録から消えない）", () => {
+  const c = { ...CONFIG, ignoreBots: ["watchdog"] };
+  const row = buildRecord(c, { path: "/.env", ua: "watchdog (+https://github.com/example/watchdog)", ip: "203.0.113.9" }, RANGES);
+  assert.ok(row);
+  assert.equal(row.bot, "watchdog");
+  assert.equal(row.suspicious, 1);
+});
+
+test("ignoreBots: 設定の検査", () => {
+  assert.deepEqual(checkConfig({ ...CONFIG, ignoreBots: ["watchdog", "uptime.bot-1"] }).errors, []);
+  assert.ok(checkConfig({ ...CONFIG, ignoreBots: "watchdog" }).errors.some((e) => e.includes("ignoreBots は配列")));
+  for (const bad of ["", "watch dog", "x".repeat(41), 1]) {
+    assert.ok(checkConfig({ ...CONFIG, ignoreBots: [bad] }).errors.some((e) => e.startsWith("ignoreBots[0]")), String(bad));
+  }
+});
+
+test("withCrawlLog: ignoreBots のボットは保存先に書かない", async () => {
+  const mem = memoryStore();
+  const fetch = withCrawlLog({ ...CONFIG, ignoreBots: ["watchdog"] }, async () => new Response("ok"), { ranges: RANGES, store: mem.store });
+  const ctx = ctxSpy();
+  await fetch(req("/", { ua: "watchdog (+https://github.com/example/watchdog)", ip: "203.0.113.9" }), {}, ctx);
+  await fetch(req("/", { ua: UA.gptbot, ip: "203.0.113.9" }), {}, ctx);
+  await Promise.all(ctx.tasks);
+  assert.deepEqual(mem.rows.map((r) => r.bot), ["GPTBot"]);
+});
+
 // ---- withCrawlLog ----
 test("withCrawlLog: 応答の本文・ステータス・ヘッダーは変わらず、記録は waitUntil に渡る", async () => {
   const original = new Response("こんにちは", { status: 203, headers: { "content-type": "text/plain; charset=utf-8", "x-app": "1", "set-cookie": "a=b" } });

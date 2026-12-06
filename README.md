@@ -36,7 +36,7 @@ example/            ← ローカル確認用の最小の Worker（wrangler dev�
 
 #### 版の番号（コピー元とのずれに気づく）
 
-`crawl-lib.mjs` / `crawl-worker.mjs` / `crawl-ranges.mjs` は `VERSION` を export します（今は `0.2.0`）。
+`crawl-lib.mjs` / `crawl-worker.mjs` / `crawl-ranges.mjs` は `VERSION` を export します（今は `0.3.0`）。
 
 - 版が違うと、import した時点でエラーになります（一部のファイルだけ差し替えた状態を防ぐ）
 - `node crawl/crawl-ranges.mjs --version` で、組み込み先の版を表示できます
@@ -44,7 +44,7 @@ example/            ← ローカル確認用の最小の Worker（wrangler dev�
 
   ```js
   import { VERSION } from "../crawl/crawl-lib.mjs";
-  assert.equal(VERSION, "0.2.0"); // kit 本体の package.json の version と同じにする
+  assert.equal(VERSION, "0.3.0"); // kit 本体の package.json の version と同じにする
   ```
 
 `test/` `example/` `package.json` は kit 自体のテスト用です。組み込み先にはコピー不要です。
@@ -108,6 +108,20 @@ Cloudflare は確認済みボットの情報を `request.cf.botManagement.verifi
 - `suspiciousPaths`（`/.env` `/.git` `/wp-admin` など）へのアクセスは、**UA に関係なく**記録します。パスのどこかに項目が現れ、直後が終わり・`/`・`.`・`-`・`_` なら一致します（`/.env` は `/.env.local` `/api/.env` に一致し、`/.envoy` には一致しない）
 - `disallowPaths` にボットが来たら `disallowed` の印を付けます。GEO Kit の `geo.config.json` の `aiCrawlers.disallowPaths` と同じ値を入れてください（robots.txt の Disallow と同じ前方一致）
   - ChatGPT-User など `user` のボットは「利用者の依頼なので robots.txt が適用されない場合がある」と各社が明記しています。disallowed に出ても規約違反とは限りません
+
+### 自分の監視を記録しない（`ignoreBots`）
+
+死活監視など、自分で動かしているボットが毎回記録されるのを止めるには、ダッシュボードに出るボット名を `ignoreBots` に入れます。
+
+```json
+"ignoreBots": ["watchdog"]
+```
+
+- 判定したボット名（ダッシュボードの「ボット」の欄の名前）と、大文字小文字を区別せずに**完全一致**したものだけを外します。
+  UA が `watchdog (+https://github.com/…)` なら、ボット名は `watchdog` です
+- **`suspiciousPaths` へのアクセスは、`ignoreBots` のボットでも記録します。** UA は誰でも名乗れるので、監視の名前を名乗ってスキャンしても記録から消えないようにしています
+- 外したリクエストは、記録の上限（`rateLimit`）の数え上げにも入りません
+- GPTBot など表にあるボットの名前も書けますが、そのボットの訪問は一切見えなくなります。外すのは自分の監視だけにしてください
 
 ## 組み込み方（Cloudflare Workers）
 
@@ -214,6 +228,7 @@ npx wrangler secret put CRAWL_DISCORD_WEBHOOK
 - 1 つの D1 を複数のアプリで共有する場合、各アプリの `siteId` を変えてください。
   ダッシュボードに出るのは**既定では自分の siteId だけ**です（`dashboard.sites: "self"`）。ほかのアプリの分も見たいアプリだけ `"all"` にします（下の「複数アプリで D1 を共有するとき」）
 - 保持期間（`retentionDays`）を過ぎた行は、cron で**自分の siteId の行だけ**消します（上限の数え上げ・超過の件数の古い行も消します）
+- **0.2.0 から更新する場合**: 0.3.0 は設定 `ignoreBots` を足しただけで、テーブルは変わりません（マイグレーション不要。ファイルを丸ごと差し替える）
 - **0.1.0 から更新する場合**: 0.2.0 で上限用のテーブル（`crawl_rate` / `crawl_dropped`）が増えました。`schema.sql` は何度流しても同じ結果になるので、
   `cp crawl/schema.sql migrations/0002_crawl_kit_0_2_0.sql` として、次のマイグレーションに適用してください（無いと記録が失敗し、`console.error` に出ます）
 - ローカル開発の `CRAWL_TOKEN` は `.dev.vars` に書きます（`.gitignore` に `.dev.vars*` があることを確認）
@@ -278,6 +293,7 @@ npx wrangler secret put CRAWL_DISCORD_WEBHOOK
 | `dashboard.sites` | `"self"` | ダッシュボードに出すサイト。`"self"` は自分の siteId だけ、`"all"` は同じ D1 のほかのアプリも |
 | `rateLimit` | `{ "perMinute": 30, "perDay": 1000 }` | 同じ IP・同じカテゴリの記録の上限。`false` で無効 |
 | `ignorePaths` | favicon など | 記録しないパス（完全一致。`/` で終わる項目は前方一致） |
+| `ignoreBots` | なし | 記録しないボット（ボット名と完全一致。大文字小文字は区別しない）。`suspiciousPaths` へのアクセスは記録する |
 | `suspiciousPaths` | なし | UA に関係なく記録するパス。サンプルに代表的なものを入れてあります |
 | `disallowPaths` | なし | ボットが来たら disallowed の印。geo.config.json の `aiCrawlers.disallowPaths` と同じ値 |
 | `watchFiles` | robots.txt / llms.txt / llms-full.txt / sitemap.xml | 読まれたかを一覧にするファイル |

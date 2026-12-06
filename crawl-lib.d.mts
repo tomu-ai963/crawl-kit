@@ -18,6 +18,8 @@ export interface CrawlConfig {
   rateLimit?: { perMinute?: number; perDay?: number } | false;
   /** 記録しないパス（完全一致。"/" で終わる項目は前方一致） */
   ignorePaths?: string[];
+  /** 記録しないボット（ダッシュボードに出るボット名と完全一致。大文字小文字は区別しない）。suspiciousPaths へのアクセスは記録する */
+  ignoreBots?: string[];
   /** UA に関係なく記録するパス（/.env など。パスのどこかに現れれば一致） */
   suspiciousPaths?: string[];
   /** ボットが来たら disallowed の印を付けるパス（robots.txt の Disallow と同じ前方一致） */
@@ -143,6 +145,7 @@ export function extractPrefixes(json: unknown): string[];
 export function resolveConfig(c: CrawlConfig): CrawlConfig & typeof DEFAULTS;
 export function checkConfig(c: CrawlConfig): { errors: string[]; warnings: string[] };
 export function isIgnored(c: CrawlConfig, path: string): boolean;
+export function isIgnoredBot(c: CrawlConfig, botName: string | null | undefined): boolean;
 export function isDashboard(c: CrawlConfig, path: string): boolean;
 export function isSuspicious(c: CrawlConfig, path: string): boolean;
 export function isDisallowed(c: CrawlConfig, path: string): boolean;
