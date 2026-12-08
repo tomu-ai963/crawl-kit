@@ -36,7 +36,7 @@ example/            ← ローカル確認用の最小の Worker（wrangler dev�
 
 #### 版の番号（コピー元とのずれに気づく）
 
-`crawl-lib.mjs` / `crawl-worker.mjs` / `crawl-ranges.mjs` は `VERSION` を export します（今は `0.3.0`）。
+`crawl-lib.mjs` / `crawl-worker.mjs` / `crawl-ranges.mjs` は `VERSION` を export します（今は `0.4.0`）。
 
 - 版が違うと、import した時点でエラーになります（一部のファイルだけ差し替えた状態を防ぐ）
 - `node crawl/crawl-ranges.mjs --version` で、組み込み先の版を表示できます
@@ -44,7 +44,7 @@ example/            ← ローカル確認用の最小の Worker（wrangler dev�
 
   ```js
   import { VERSION } from "../crawl/crawl-lib.mjs";
-  assert.equal(VERSION, "0.3.0"); // kit 本体の package.json の version と同じにする
+  assert.equal(VERSION, "0.4.0"); // kit 本体の package.json の version と同じにする
   ```
 
 `test/` `example/` `package.json` は kit 自体のテスト用です。組み込み先にはコピー不要です。
@@ -228,6 +228,8 @@ npx wrangler secret put CRAWL_DISCORD_WEBHOOK
 - 1 つの D1 を複数のアプリで共有する場合、各アプリの `siteId` を変えてください。
   ダッシュボードに出るのは**既定では自分の siteId だけ**です（`dashboard.sites: "self"`）。ほかのアプリの分も見たいアプリだけ `"all"` にします（下の「複数アプリで D1 を共有するとき」）
 - 保持期間（`retentionDays`）を過ぎた行は、cron で**自分の siteId の行だけ**消します（上限の数え上げ・超過の件数の古い行も消します）
+- **0.3.0 から更新する場合**: 0.4.0 もテーブルは変わりません（マイグレーション不要。ファイルを丸ごと差し替える）。
+  上限の数え方が変わります（IPv6 は /64 ごと・サイト全体の上限・続けて超えた分は D1 に書かない。下の「記録の上限」）
 - **0.2.0 から更新する場合**: 0.3.0 は設定 `ignoreBots` を足しただけで、テーブルは変わりません（マイグレーション不要。ファイルを丸ごと差し替える）
 - **0.1.0 から更新する場合**: 0.2.0 で上限用のテーブル（`crawl_rate` / `crawl_dropped`）が増えました。`schema.sql` は何度流しても同じ結果になるので、
   `cp crawl/schema.sql migrations/0002_crawl_kit_0_2_0.sql` として、次のマイグレーションに適用してください（無いと記録が失敗し、`console.error` に出ます）
@@ -238,6 +240,10 @@ npx wrangler secret put CRAWL_DISCORD_WEBHOOK
 `GET /__crawl`（`dashboard.path`）を開くと、Basic 認証のあとで一覧が出ます。スマホでも見られます。
 
 - ユーザー名は何でもよく、パスワードがシークレット `CRAWL_TOKEN` です（比較は時間一定）
+- **`http://` で開くと、パスワードを聞く前に `https://` へ移します**（308。パスワードが平文で流れないように）。`localhost` / `127.0.0.1` / `[::1]` / `*.localhost` は `http://` のままです（ローカル開発）
+- `https://` のダッシュボードの応答には `Strict-Transport-Security: max-age=31536000` を付けます。**このホスト全体**（サブドメインは含まない）で、ブラウザが以後 1 年間 `http://` を `https://` に読み替えます
+- **誤ったパスワードを送ったリクエストは suspicious として記録します**（パス・IP・UA 由来のボット名・ステータス 401）。総当たりはダッシュボードの「脆弱性スキャン」に出ます。
+  パスワードを送っていないリクエスト（ブラウザが最初に開いたとき）と、ダッシュボードが無効（404）のときは記録しません
 - **`CRAWL_TOKEN` が未設定、または 16 文字未満の場合、ダッシュボードは 404 を返します**（ダッシュボードがあることも見せない）。
   16 文字未満のときは、総当たりで破られやすいので無効にしたうえで `console.error` に理由を出します。ランダムな 32 文字程度を推奨します
   （例: `node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))" | npx wrangler secret put CRAWL_TOKEN`）
@@ -261,17 +267,24 @@ npx wrangler secret put CRAWL_DISCORD_WEBHOOK
 
 ### 記録の上限（洪水対策・`rateLimit`）
 
-同じ IP からの大量のスキャンや、1 つのボットの連続アクセスで D1 が埋まらないよう、**同じ siteId・同じ IP・同じカテゴリ**ごとに上限をかけます。
+大量のスキャンや 1 つのボットの連続アクセスで、D1 が埋まったり D1 の書き込み件数（無料枠はアカウント全体で 1 日 10 万行）を使い切ったりしないよう、上限をかけます。
 
 | 設定 | 既定 | 数え方 |
 |---|---|---|
-| `rateLimit.perMinute` | 30 | その 1 分（UTC の分）に来た回数。超えた分は記録しない |
-| `rateLimit.perDay` | 1000 | その日（`utcOffsetMinutes` の日付）に記録した件数。達したらその日はもう記録しない |
+| `rateLimit.perMinute` | 30 | 同じ siteId・同じ IP・同じカテゴリで、その 1 分（UTC の分）に来た回数。超えた分は記録しない |
+| `rateLimit.perDay` | 1000 | 同じ siteId・同じ IP・同じカテゴリで、その日（`utcOffsetMinutes` の日付）に記録した件数。達したらその日はもう記録しない |
+| `rateLimit.sitePerDay` | 10000 | 同じ siteId 全体で、その日に記録した件数。達したらその日はもう記録しない（D1 で数える） |
+| `rateLimit.sitePerMinute` | 300 | 1 つの Worker インスタンスが 1 分に D1 へ書き込む回数。超えた分は書かない（インスタンスの中で数える） |
 
+- **IPv6 は /64 ごとに数えます。** 1 台の機械が /64 の中でアドレスをいくらでも変えられるためです（記録する IP はアドレスそのまま。`crawl_dropped` の IP は `2001:db8:0:1::/64` の形）
+- **IP を変えながらの大量アクセスは、サイト全体の上限（`sitePerDay` / `sitePerMinute`）で止まります。** そのあいだは正規のボットも記録されません。
+  `sitePerDay` に達した日は、ダッシュボードに知らせが出ます（JSON の `siteFullDays`。数え上げは 2 日分しか残らないので今日と昨日だけ）
 - 上限を超えた分は行を作らず、`crawl_dropped` に「日付・IP・カテゴリごとの件数」だけを数えます。ダッシュボードの「上限を超えて記録しなかった分」と JSON の `dropped` に出ます
-- 数え上げ・記録・超過の件数は、D1 の 1 回の batch（トランザクション）で行います。上限を超えたリクエストも、数え上げのために D1 への書き込みは発生します
-  （大量の攻撃そのものは、Cloudflare の WAF・Rate limiting rules で止めてください）
-- D1 が無い（console に出すだけの）ときは、Worker のインスタンスの中だけで数えます（インスタンスごとに別に数えるので目安です）
+- **D1 に書く前に、Worker のインスタンスの中で上限を判定します。** 同じ IP が上限を超えたら、最初の 1 回だけ D1 に書いて超過として数え、続きは D1 に書きません。
+  `sitePerDay` に達したと分かったインスタンスは、その日はもう D1 に書きません。このため **`dropped` の件数は実際より少なく出ます（「少なくとも」の数）**
+- 数え上げ・記録・超過の件数は、D1 の 1 回の batch（トランザクション）で行います（大量の攻撃そのものは、Cloudflare の WAF・Rate limiting rules で止めてください）
+- `options.store` で差し替えた保存先にも、インスタンスの中での判定は効きます（`rateLimit: false` で無効）
+- D1 が無い（console に出すだけの）ときは、インスタンスの中での判定だけになります（インスタンスごとに別に数えるので目安です）
 - `"rateLimit": false` で上限をなくせます。応答には一切影響しません（上限を超えても、ハンドラーの応答をそのまま返します）
 
 ### Discord への前日のまとめ（任意）
@@ -291,8 +304,8 @@ npx wrangler secret put CRAWL_DISCORD_WEBHOOK
 | `dashboard.path` | `/__crawl` | ダッシュボードのパス（記録しない） |
 | `dashboard.utcOffsetMinutes` | 540 | 日別集計・Discord・1 日の上限の日付の時差 |
 | `dashboard.sites` | `"self"` | ダッシュボードに出すサイト。`"self"` は自分の siteId だけ、`"all"` は同じ D1 のほかのアプリも |
-| `rateLimit` | `{ "perMinute": 30, "perDay": 1000 }` | 同じ IP・同じカテゴリの記録の上限。`false` で無効 |
-| `ignorePaths` | favicon など | 記録しないパス（完全一致。`/` で終わる項目は前方一致） |
+| `rateLimit` | `{ "perMinute": 30, "perDay": 1000, "sitePerDay": 10000, "sitePerMinute": 300 }` | 記録の上限（上の「記録の上限」）。`false` で無効 |
+| `ignorePaths` | favicon など | 記録しないパス（完全一致。`/` で終わる項目は前方一致）。`suspiciousPaths` に一致するものは記録する（`/assets/.env` など） |
 | `ignoreBots` | なし | 記録しないボット（ボット名と完全一致。大文字小文字は区別しない）。`suspiciousPaths` へのアクセスは記録する |
 | `suspiciousPaths` | なし | UA に関係なく記録するパス。サンプルに代表的なものを入れてあります |
 | `disallowPaths` | なし | ボットが来たら disallowed の印。geo.config.json の `aiCrawlers.disallowPaths` と同じ値 |
@@ -315,7 +328,8 @@ npx wrangler secret put CRAWL_DISCORD_WEBHOOK
 
   取得日から 60 日を過ぎると `--check` が ⚠ を出します
 - 記録の対象は Worker を通ったリクエストだけです（上の `run_worker_first` を参照）
-- 記録するたびに D1 に書き込みます（上限の数え上げを含め、1 リクエストで数行）。ボットの多いサイトでは D1 の書き込み件数（無料枠）に注意してください
+- 記録するたびに D1 に書き込みます（上限の数え上げを含め、1 リクエストで数行）。ボットの多いサイトでは D1 の書き込み件数（無料枠）に注意してください。
+  書き込みの上限は `rateLimit.sitePerDay` / `sitePerMinute` で決まります
 
 ## 保存先のアダプター
 
@@ -324,7 +338,7 @@ npx wrangler secret put CRAWL_DISCORD_WEBHOOK
 ```js
 {
   kind: "analytics-engine",
-  async write(row, { config, now }) { /* 1 件書く（上限は保存先ごとに実装する） */ },
+  async write(row, { config, now, verdict }) { /* 1 件書く。{ siteFull: true } を返すと、そのインスタンスはその日もう書かない */ },
   summary: null,            // 集計できない保存先は null（ダッシュボードは「保存先なし」）
   async purge(site, before, { config, now }) { return 0; },
 }

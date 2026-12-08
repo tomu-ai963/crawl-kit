@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { VERSION as LIB_VERSION, RANGE_SOURCES, extractPrefixes, checkRanges } from "./crawl-lib.mjs";
 
 // 版の番号（crawl-lib.mjs と同じでなければ、片方だけ差し替えたことになる）
-export const VERSION = "0.3.0";
+export const VERSION = "0.4.0";
 if (LIB_VERSION !== VERSION)
   throw new Error(`crawl-ranges.mjs (${VERSION}) と crawl-lib.mjs (${LIB_VERSION}) の版が違います。kit のファイルは丸ごと差し替えてください`);
 

@@ -30,6 +30,9 @@ import {
   renderDashboard,
   buildDigest,
   shapeSummary,
+  rateKeyIp,
+  writeStatements,
+  createMemoryLimiter,
 } from "../crawl-lib.mjs";
 import {
   VERSION as WORKER_VERSION,
@@ -747,19 +750,21 @@ test("上限: 同じ IP・同じカテゴリは 1 分の上限を超えると行
   const count = () => db.raw.prepare("SELECT COUNT(*) AS n FROM crawl_log").get().n;
   const dropped = () => db.raw.prepare("SELECT ip, category, n FROM crawl_dropped ORDER BY ip").all().map((x) => `${x.ip} ${x.category} ${x.n}`);
   assert.equal(count(), 3 + 1 + 1);
-  assert.deepEqual(dropped(), ["203.0.113.1 training 2"]);
+  // 超えた最初の 1 回だけ D1 に書いて数える（続きの超過はインスタンスの中で捨て、D1 に書かない）
+  assert.deepEqual(dropped(), ["203.0.113.1 training 1"]);
 
   // 次の分には 1 分の上限は戻るが、1 日の上限（5）で止まる
   clock = new Date("2026-12-04T01:01:10Z");
   for (let i = 0; i < 4; i++) await send(`/r${i}`, { ua: UA.gptbot, ip: "203.0.113.1" });
   assert.equal(count(), 5 + 2, "1 日 5 件まで");
-  assert.deepEqual(dropped(), ["203.0.113.1 training 4"]);
+  // 1 日の上限での超過と、1 分の上限での超過を、それぞれ最初の 1 回だけ数える
+  assert.deepEqual(dropped(), ["203.0.113.1 training 3"]);
 
   const json = await (await fetch(req("/__crawl?format=json&days=1", { auth: basic("crawl", TOKEN) }), env, ctxSpy())).json();
-  assert.equal(json.dropped.total, 4);
-  assert.deepEqual(json.dropped.rows, [{ ip: "203.0.113.1", category: "training", count: 4 }]);
+  assert.equal(json.dropped.total, 3);
+  assert.deepEqual(json.dropped.rows, [{ ip: "203.0.113.1", category: "training", count: 3 }]);
   const html = await (await fetch(req("/__crawl?days=1", { auth: basic("crawl", TOKEN) }), env, ctxSpy())).text();
-  assert.match(html, /上限を超えて記録しなかった分（4 件）/);
+  assert.match(html, /上限を超えて記録しなかった分（少なくとも 3 件）/);
 
   // 保持期間の削除で、数え上げの古い行と超過の古い件数も消える
   db.raw.prepare("INSERT INTO crawl_dropped (site, day, ip, category, n) VALUES ('test-app', '2026-01-01', '', 'training', 9)").run();
@@ -781,6 +786,9 @@ test("上限: rateLimit: false なら上限なし・設定の誤りはエラー"
   assert.equal(db.raw.prepare("SELECT COUNT(*) AS n FROM crawl_log").get().n, 40);
   assert.equal(checkConfig({ ...CONFIG, rateLimit: { perMinute: 0 } }).errors.length, 1);
   assert.equal(checkConfig({ ...CONFIG, rateLimit: "x" }).errors.length, 1);
+  assert.equal(checkConfig({ ...CONFIG, rateLimit: { sitePerDay: 0 } }).errors.length, 1);
+  assert.equal(checkConfig({ ...CONFIG, rateLimit: { sitePerMinute: 1.5 } }).errors.length, 1);
+  assert.equal(checkConfig({ ...CONFIG, rateLimit: { sitePerDay: 5, sitePerMinute: 5 } }).errors.length, 0);
   assert.equal(checkConfig({ ...CONFIG, dashboard: { sites: "others" } }).errors.length, 1);
 });
 
@@ -827,6 +835,173 @@ test("複数アプリで共有: 既定（self）は ?site= を付けても自分
   const other = JSON.parse(await get(ALL, "format=json&site=secret-app"));
   assert.deepEqual(other.paths.map((p) => p.path), ["/theirs"]);
   assert.match(await get(ALL, ""), /name="site"/);
+});
+
+// ---- 0.4.0: 書き込みの上限・IPv6 の /64・サイト全体の上限 ----
+test("rateKeyIp: IPv4 はそのまま、IPv6 は /64 にまとめる、IPv4 射影は IPv4、不正は空", () => {
+  assert.equal(rateKeyIp("203.0.113.1"), "203.0.113.1");
+  assert.equal(rateKeyIp("::ffff:203.0.113.1"), "203.0.113.1");
+  assert.equal(rateKeyIp("2001:db8:0:1::5"), "2001:db8:0:1::/64");
+  assert.equal(rateKeyIp("2001:0db8:0000:0001:ffff:ffff:ffff:ffff"), "2001:db8:0:1::/64");
+  assert.notEqual(rateKeyIp("2001:db8:0:2::5"), rateKeyIp("2001:db8:0:1::5"));
+  assert.equal(rateKeyIp(null), "");
+  assert.equal(rateKeyIp("not-an-ip"), "");
+});
+
+test("D1 の SQL: 上限の判定（1 分・1 日・サイト全体）と超過の件数が正確に数えられる（関門なし）", { skip: !sqlite && "node:sqlite がない" }, async () => {
+  const db = fakeD1();
+  const store = createD1Store(db);
+  const cfg = { ...CONFIG, rateLimit: { perMinute: 3, perDay: 5, sitePerDay: 7, sitePerMinute: 1000 } };
+  const now = new Date("2026-12-04T01:00:10Z");
+  const row = (ip, path = "/") => buildRecord(cfg, { path, ua: UA.gptbot, ip }, RANGES, now);
+  const results = [];
+  for (let i = 0; i < 5; i++) results.push(await store.write(row("203.0.113.1"), { config: cfg, now })); // 1 分 3 件まで
+  const count = () => db.raw.prepare("SELECT COUNT(*) AS n FROM crawl_log").get().n;
+  const dropped = () => db.raw.prepare("SELECT ip, n FROM crawl_dropped ORDER BY ip").all().map((x) => `${x.ip} ${x.n}`);
+  const siteDay = () => db.raw.prepare("SELECT n FROM crawl_rate WHERE site = 'test-app' AND ip = '*' AND category = '*'").get()?.n;
+  assert.equal(count(), 3);
+  assert.deepEqual(dropped(), ["203.0.113.1 2"]);
+  assert.equal(siteDay(), 3, "サイト全体の 1 日の件数は記録した分だけ増える");
+  assert.ok(results.every((r) => r.siteFull === false));
+
+  // 別の IP から 4 件 → サイト全体 7 件で止まる（7 件目で siteFull を返す）
+  const r2 = [];
+  for (let i = 0; i < 3; i++) r2.push(await store.write(row(`203.0.113.${10 + i}`), { config: cfg, now }));
+  assert.deepEqual(r2.map((r) => r.siteFull), [false, false, false]);
+  assert.equal(count(), 6);
+  const last = await store.write(row("203.0.113.20"), { config: cfg, now });
+  assert.equal(last.siteFull, true);
+  assert.equal(count(), 7);
+  assert.equal((await store.write(row("203.0.113.21"), { config: cfg, now })).siteFull, true);
+  assert.equal(count(), 7, "sitePerDay を超えては記録しない");
+  assert.equal(siteDay(), 7, "記録しなかった分ではサイト全体の件数は増えない");
+  assert.deepEqual(dropped(), ["203.0.113.1 2", "203.0.113.21 1"]);
+});
+
+test("上限: IPv6 で /64 の中のアドレスを変えても、同じ /64 は 1 分の上限で止まる", { skip: !sqlite && "node:sqlite がない" }, async () => {
+  const db = fakeD1();
+  const cfg = { ...CONFIG, rateLimit: { perMinute: 30, perDay: 1000 } };
+  const now = new Date("2026-12-04T01:00:10Z");
+  const fetch = withCrawlLog(cfg, () => new Response("ok"), { ranges: RANGES, now: () => now });
+  let batches = 0;
+  const env = { CRAWL_DB: { ...db, batch: (s) => (batches++, db.batch(s)) } };
+  for (let i = 1; i <= 1000; i++) {
+    const ctx = ctxSpy();
+    await fetch(req("/.env", { ua: "curl/8.0", ip: `2001:db8:0:1::${i.toString(16)}` }), env, ctx);
+    await ctx.settle();
+  }
+  assert.equal(db.raw.prepare("SELECT COUNT(*) AS n FROM crawl_log").get().n, 30, "0.3.0 では 1000 行入っていた");
+  assert.deepEqual(db.raw.prepare("SELECT DISTINCT ip FROM crawl_rate WHERE ip != '*'").all().map((x) => x.ip), ["2001:db8:0:1::/64"]);
+  assert.deepEqual(db.raw.prepare("SELECT ip, n FROM crawl_dropped").all().map((x) => `${x.ip} ${x.n}`), ["2001:db8:0:1::/64 1"]);
+  assert.equal(batches, 31, "上限を超えたあとは D1 に書かない（記録 30 回 + 超過を数える 1 回）");
+  // 記録する IP はアドレスそのまま
+  assert.equal(db.raw.prepare("SELECT ip FROM crawl_log ORDER BY id LIMIT 1").get().ip, "2001:db8:0:1::1");
+});
+
+test("上限: /64 を変えながらでも、インスタンスの 1 分の書き込み（sitePerMinute）で止まり、知らせるのは 1 回", async (t) => {
+  const warns = t.mock.method(console, "warn", () => {});
+  const mem = memoryStore();
+  const cfg = { ...CONFIG, rateLimit: { perMinute: 30, perDay: 1000, sitePerMinute: 50 } };
+  let clock = new Date("2026-12-04T01:00:10Z");
+  const fetch = withCrawlLog(cfg, () => new Response("ok"), { ranges: RANGES, store: mem.store, now: () => clock });
+  const send = async (i) => {
+    const ctx = ctxSpy();
+    await fetch(req("/", { ua: "curl/8.0", ip: `2001:db8:${i.toString(16)}::1` }), {}, ctx);
+    await ctx.settle();
+  };
+  for (let i = 1; i <= 200; i++) await send(i);
+  assert.equal(mem.rows.length, 50);
+  assert.equal(warns.mock.calls.filter((c) => String(c.arguments[0]).includes("sitePerMinute")).length, 1);
+  clock = new Date("2026-12-04T01:01:10Z");
+  for (let i = 201; i <= 210; i++) await send(i);
+  assert.equal(mem.rows.length, 60, "次の分には戻る");
+});
+
+test("上限: 保存先がサイト全体の 1 日の上限に達したと返したら、そのインスタンスはその日もう書かない", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  let writes = 0;
+  const store = () => ({ kind: "x", write: async () => (writes++, { siteFull: writes >= 3 }), summary: null, purge: async () => 0 });
+  let clock = new Date("2026-12-04T01:00:10Z");
+  const fetch = withCrawlLog(CONFIG, () => new Response("ok"), { ranges: RANGES, store, now: () => clock });
+  const send = async (ip) => {
+    const ctx = ctxSpy();
+    await fetch(req("/", { ua: UA.gptbot, ip }), {}, ctx);
+    await ctx.settle();
+  };
+  for (let i = 1; i <= 10; i++) await send(`203.0.113.${i}`);
+  assert.equal(writes, 3);
+  clock = new Date("2026-12-04T15:00:10Z"); // 日本時間で翌日
+  await send("203.0.113.50");
+  assert.equal(writes, 4, "日が変わると戻る");
+});
+
+test("ダッシュボード: サイト全体の 1 日の上限に達した日を知らせる", { skip: !sqlite && "node:sqlite がない" }, async () => {
+  const db = fakeD1();
+  const day = new Date(Date.now() + 540 * 60000).toISOString().slice(0, 10);
+  db.raw.prepare("INSERT INTO crawl_rate (site, ip, category, bucket, n) VALUES ('test-app', '*', '*', ?, 10000)").run(`d:${day}`);
+  db.raw.prepare("INSERT INTO crawl_rate (site, ip, category, bucket, n) VALUES ('other-app', '*', '*', ?, 10000)").run(`d:${day}`);
+  const fetch = withCrawlLog(CONFIG, () => new Response("ok"), { ranges: RANGES });
+  const env = { CRAWL_DB: db, CRAWL_TOKEN: TOKEN };
+  const json = await (await fetch(req("/__crawl?format=json", { auth: basic("crawl", TOKEN) }), env, ctxSpy())).json();
+  assert.deepEqual(json.siteFullDays, [day]);
+  const html = await (await fetch(req("/__crawl", { auth: basic("crawl", TOKEN) }), env, ctxSpy())).text();
+  assert.match(html, /サイト全体の 1 日の上限/);
+});
+
+test("ダッシュボード: http:// はパスワードを聞かずに https:// へ移す（localhost を除く）・https は HSTS", async () => {
+  const fetch = withCrawlLog(CONFIG, () => new Response("app"), { ranges: RANGES, store: () => createConsoleStore() });
+  const env = { CRAWL_TOKEN: TOKEN };
+  const plain = await fetch(new Request("http://app.example.dev/__crawl?days=30&format=json"), env, ctxSpy());
+  assert.equal(plain.status, 308);
+  assert.equal(plain.headers.get("location"), "https://app.example.dev/__crawl?days=30&format=json");
+  assert.equal(plain.headers.get("www-authenticate"), null, "http ではパスワードを聞かない");
+  const withAuth = await fetch(new Request("http://app.example.dev/__crawl", { headers: { authorization: basic("crawl", TOKEN) } }), env, ctxSpy());
+  assert.equal(withAuth.status, 308, "http で正しいパスワードが来ても中身は返さない");
+  // 未設定のときは http でも 404（ダッシュボードがあることを見せない）
+  assert.equal((await fetch(new Request("http://app.example.dev/__crawl"), {}, ctxSpy())).status, 404);
+  for (const host of ["localhost:8787", "127.0.0.1:8787", "[::1]:8787", "app.localhost"]) {
+    const local = await fetch(new Request(`http://${host}/__crawl`), env, ctxSpy());
+    assert.equal(local.status, 401, host);
+    assert.equal(local.headers.get("strict-transport-security"), null, host);
+  }
+  const secure = await fetch(req("/__crawl"), env, ctxSpy());
+  assert.equal(secure.status, 401);
+  assert.equal(secure.headers.get("strict-transport-security"), "max-age=31536000");
+  const ok = await fetch(req("/__crawl", { auth: basic("crawl", TOKEN) }), env, ctxSpy());
+  assert.equal(ok.headers.get("strict-transport-security"), "max-age=31536000");
+});
+
+test("ダッシュボード: 誤ったパスワードは suspicious として記録する（パスワードなし・正しいパスワードは記録しない）", async () => {
+  const mem = memoryStore();
+  const fetch = withCrawlLog(CONFIG, () => new Response("app"), { ranges: RANGES, store: mem.store });
+  const env = { CRAWL_TOKEN: TOKEN };
+  const ctx = ctxSpy();
+  await fetch(req("/__crawl", { ip: "203.0.113.77" }), env, ctx); // ブラウザの最初のリクエスト（パスワードなし）
+  await fetch(req("/__crawl", { auth: basic("crawl", TOKEN) }), env, ctx);
+  await fetch(req("/__crawl?format=json", { auth: basic("crawl", "guess1"), ip: "203.0.113.77", ua: "curl/8.0" }), env, ctx);
+  await fetch(req("/__crawl/", { auth: "Basic !!!", ip: "203.0.113.77" }), env, ctx);
+  await ctx.settle();
+  assert.equal(mem.rows.length, 2);
+  assert.deepEqual(
+    mem.rows.map((r) => [r.path, r.status, r.suspicious, r.bot, r.ip]),
+    [
+      ["/__crawl", 401, 1, "curl", "203.0.113.77"],
+      ["/__crawl/", 401, 1, null, "203.0.113.77"],
+    ],
+  );
+  // 未設定（404）は記録しない
+  await fetch(req("/__crawl", { auth: basic("crawl", "guess2") }), {}, ctx);
+  await ctx.settle();
+  assert.equal(mem.rows.length, 2);
+});
+
+test("ignorePaths の前方一致の下でも、suspiciousPaths へのアクセスは記録する", () => {
+  const cfg = { ...CONFIG, ignorePaths: ["/assets/", "/favicon.ico"] };
+  assert.equal(buildRecord(cfg, { path: "/assets/app.js", ua: UA.gptbot, ip: "192.0.2.1" }, RANGES), null);
+  const r = buildRecord(cfg, { path: "/assets/.env", ua: UA.chrome, ip: "203.0.113.9" }, RANGES);
+  assert.equal(r?.suspicious, 1);
+  assert.equal(r.path, "/assets/.env");
+  assert.equal(buildRecord(cfg, { path: "/assets/.git/config", ua: "curl/8.0", ip: "203.0.113.9" }, RANGES)?.suspicious, 1);
 });
 
 // ---- 版 ----

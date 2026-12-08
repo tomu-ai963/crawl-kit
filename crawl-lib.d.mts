@@ -14,8 +14,13 @@ export interface CrawlConfig {
    * （"self" = 自分の siteId だけ（既定）/ "all" = 同じ D1 のほかのアプリも切り替えて見られる）
    */
   dashboard?: { path?: string; utcOffsetMinutes?: number; sites?: "self" | "all" };
-  /** 同じ IP・同じカテゴリの記録の上限（既定 1 分 30 回・1 日 1000 件）。超えた分は件数だけ数える。false で無効 */
-  rateLimit?: { perMinute?: number; perDay?: number } | false;
+  /**
+   * 記録の上限。false で無効。
+   * perMinute / perDay … 同じ IP（IPv6 は /64）・同じカテゴリ（既定 1 分 30 回・1 日 1000 件）。超えた分は件数だけ数える
+   * sitePerDay … サイト全体で 1 日に記録する件数（既定 10000）
+   * sitePerMinute … 1 つの Worker インスタンスが 1 分に保存先へ書き込む回数（既定 300）
+   */
+  rateLimit?: { perMinute?: number; perDay?: number; sitePerDay?: number; sitePerMinute?: number } | false;
   /** 記録しないパス（完全一致。"/" で終わる項目は前方一致） */
   ignorePaths?: string[];
   /** 記録しないボット（ダッシュボードに出るボット名と完全一致。大文字小文字は区別しない）。suspiciousPaths へのアクセスは記録する */
@@ -77,6 +82,8 @@ export interface RequestInfo {
   ip?: string | null;
   country?: string | null;
   status?: number;
+  /** ダッシュボードの認証に失敗した（ダッシュボードのパスでも suspicious として記録する） */
+  authFailed?: boolean;
 }
 export interface Filters {
   days: number;
@@ -117,10 +124,14 @@ export interface Summary {
   dropped: { total: number; rows: { ip: string | null; category: Category; count: number }[] };
   /** dashboard.sites が "all" のときだけ、同じ D1 にあるほかの siteId */
   sites: string[];
+  /** サイト全体の 1 日の上限（sitePerDay）に達した日（今日と昨日の分だけ） */
+  siteFullDays: string[];
 }
 export interface Query {
   sql: string;
   params: unknown[];
+  /** writeStatements の最後の SELECT（サイト全体のその日の件数を返す） */
+  siteDay?: boolean;
 }
 
 export const VERSION: string;
@@ -155,7 +166,9 @@ export function purgeQuery(site: string, before: string, limit?: number): Query;
 export function localDay(date: Date | string | number, offsetMin: number): string;
 export function writeStatements(c: CrawlConfig, row: CrawlRecord, now?: Date): Query[];
 export function purgeAuxQueries(c: CrawlConfig, site: string, now?: Date): Query[];
-export function createMemoryLimiter(c: CrawlConfig): { check(row: CrawlRecord, now?: Date): "ok" | "drop" | "first-drop" };
+export function rateKeyIp(ip: string | null | undefined): string;
+export type LimiterVerdict = "ok" | "drop" | "first-drop" | "site-drop";
+export function createMemoryLimiter(c: CrawlConfig): { check(row: CrawlRecord, now?: Date): LimiterVerdict; markFull(now?: Date): void };
 export function parseFilters(c: CrawlConfig, params: URLSearchParams | Record<string, string>, now?: Date): Filters;
 export function yesterdayFilters(c: CrawlConfig, now?: Date): Filters & { label: string };
 export function summaryQueries(c: CrawlConfig, f: Filters): Record<string, Query>;

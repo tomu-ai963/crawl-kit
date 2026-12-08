@@ -1,6 +1,6 @@
 // Crawl Kit — 判定・検証・集計・ダッシュボード HTML（Node / Cloudflare Workers 共通・依存なし・副作用なし）
 // 版の番号。組み込み先のテストで照合すると、コピー元（kit 本体）とのずれに気づける
-export const VERSION = "0.3.0";
+export const VERSION = "0.4.0";
 
 // ---- カテゴリ ----
 // training      … 学習用のクローラー
@@ -319,8 +319,11 @@ export const DEFAULTS = {
   storage: { binding: "CRAWL_DB" },
   // sites: "self" … 自分の siteId だけを表示（既定）/ "all" … 同じ D1 を共有するほかのアプリも切り替えて見られる
   dashboard: { path: "/__crawl", utcOffsetMinutes: 540, sites: "self" },
-  // 同じ IP・同じカテゴリの記録の上限。超えた分は行を作らず、件数だけ数える。false で無効
-  rateLimit: { perMinute: 30, perDay: 1000 },
+  // 記録の上限。false で無効
+  //   perMinute / perDay … 同じ IP（IPv6 は /64 ごと）・同じカテゴリ。超えた分は行を作らず、件数だけ数える
+  //   sitePerDay         … サイト全体で 1 日に記録する件数（IP を変えながらの大量アクセスでも D1 が埋まらないように）
+  //   sitePerMinute      … 1 つの Worker インスタンスが 1 分に保存先へ書き込む回数（D1 の書き込み件数を抑える）
+  rateLimit: { perMinute: 30, perDay: 1000, sitePerDay: 10000, sitePerMinute: 300 },
   ignorePaths: ["/favicon.ico", "/favicon.svg", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"],
   // 記録しないボット（判定したボット名と大文字小文字を区別せず完全一致）。自分の死活監視など。
   // suspiciousPaths へのアクセスは、このボットでも記録する（UA は偽装できるため）
@@ -358,9 +361,9 @@ export function checkConfig(c) {
     errors.push("dashboard.utcOffsetMinutes は -840〜840 の整数にしてください（日本は 540）");
   if (d.sites != null && !["self", "all"].includes(d.sites)) errors.push('dashboard.sites は "self"（自分の siteId だけ）か "all" にしてください');
   if (c.rateLimit != null && c.rateLimit !== false) {
-    if (typeof c.rateLimit !== "object") errors.push("rateLimit は { perMinute, perDay } か false にしてください");
+    if (typeof c.rateLimit !== "object") errors.push("rateLimit は { perMinute, perDay, sitePerDay, sitePerMinute } か false にしてください");
     else
-      for (const [key, max] of [["perMinute", 100000], ["perDay", 10000000]]) {
+      for (const [key, max] of [["perMinute", 100000], ["perDay", 10000000], ["sitePerDay", 10000000], ["sitePerMinute", 100000]]) {
         const v = c.rateLimit[key];
         if (v != null && !(Number.isInteger(v) && v >= 1 && v <= max)) errors.push(`rateLimit.${key} は 1〜${max} の整数にしてください`);
       }
@@ -434,15 +437,18 @@ export function isDisallowed(c, path) {
 
 /**
  * 1 件のリクエストを記録用の行にする。記録しないもの（人間・ダッシュボード・ignorePaths・ignoreBots）は null。
- * ignoreBots のボットでも、suspiciousPaths へのアクセスは記録する（名乗りを偽装した記録逃れを防ぐ）。
- * info: { method, path, ua, ip, country, status }, ranges: crawl-ranges.json の中身, now: Date
+ * ignoreBots のボット・ignorePaths のパスでも、suspiciousPaths へのアクセスは記録する（名乗りの偽装や除外パスの下でのスキャンで記録から消えないように）。
+ * authFailed（ダッシュボードの認証に失敗した）は、ダッシュボードのパスでも suspicious として記録する（総当たりに気づけるように）。
+ * info: { method, path, ua, ip, country, status, authFailed }, ranges: crawl-ranges.json の中身, now: Date
  */
 export function buildRecord(c, info, ranges, now = new Date()) {
   // クエリ文字列とフラグメントは保存しない（トークンやメールアドレスが入っていることがある）
   const path = String(info.path ?? "/").split(/[?#]/)[0].slice(0, 512) || "/";
-  if (isDashboard(c, path) || isIgnored(c, path)) return null;
+  const authFailed = !!info.authFailed;
+  if (!authFailed && isDashboard(c, path)) return null;
+  const suspicious = authFailed || isSuspicious(c, path);
+  if (!suspicious && isIgnored(c, path)) return null;
   const bot = detectBot(info.ua);
-  const suspicious = isSuspicious(c, path);
   if (!bot && !suspicious) return null;
   if (!suspicious && isIgnoredBot(c, bot.name)) return null;
   return {
@@ -486,38 +492,61 @@ export function localDay(date, offsetMin) {
 }
 
 /**
+ * 上限を数えるときの IP のキー。IPv6 は /64 にまとめる（1 台の機械が /64 の中でいくらでもアドレスを変えられるため）。
+ * IPv4（IPv4 射影アドレスを含む）はそのまま。IP が無い・不正なら ""
+ */
+export function rateKeyIp(ip) {
+  const a = parseIp(ip);
+  if (!a) return "";
+  if (a.v === 4) return [24, 16, 8, 0].map((s) => Number((a.n >> BigInt(s)) & 255n)).join(".");
+  return [112, 96, 80, 64].map((s) => ((a.n >> BigInt(s)) & 0xffffn).toString(16)).join(":") + "::/64";
+}
+
+// サイト全体の 1 日の件数は、crawl_rate の ip = '*'・category = '*' の行で数える（実際の IP・カテゴリとは重ならない）
+const SITE_KEY = "*";
+
+/**
  * 1 件を記録する SQL（D1 の batch で 1 回のトランザクションとして実行する）。
- * rateLimit があるときは、同じ siteId・IP・カテゴリについて
- *   1 分の上限 … その分に来た回数（perMinute を超えた分は記録しない）
- *   1 日の上限 … その日に記録した件数（perDay に達したら、その日はもう記録しない）
+ * rateLimit があるときは
+ *   1 分の上限 … 同じ siteId・IP（IPv6 は /64）・カテゴリで、その分に来た回数（perMinute を超えた分は記録しない）
+ *   1 日の上限 … 同じ siteId・IP・カテゴリで、その日に記録した件数（perDay に達したら、その日はもう記録しない）
+ *   サイト全体 … 同じ siteId で、その日に記録した件数（sitePerDay に達したら、その日はもう記録しない）
  * で判定し、上限以内のときだけ crawl_log に入れる。上限を超えた分は crawl_dropped にその日の件数だけ数える（行は作らない）。
- * 判定の条件は 1 分の数え上げのあとで変わらないよう、1 日の数え上げは最後に行う
+ *
+ * 2 文目（crawl_log への INSERT）が行を入れたかを、3・4 文目は changes()（直前の文で変わった行数）で受け取る。
+ * 1 日の数え上げを 2 文目の判定より後に増やしても、判定がずれないようにするため。
+ * batch の文は 1 つの接続で順に実行されるので、changes() は必ず直前の文の結果になる。
+ * 最後の SELECT はサイト全体のその日の件数を返す（アダプターが sitePerDay に達したかを知るため）
  */
 export function writeStatements(c, row, now = new Date()) {
   const cfg = resolveConfig(c);
   if (!cfg.rateLimit) return [{ sql: INSERT_SQL, params: recordParams(row) }];
-  const { perMinute, perDay } = cfg.rateLimit;
-  const ip = row.ip ?? "";
+  const { perMinute, perDay, sitePerDay } = cfg.rateLimit;
+  const ip = rateKeyIp(row.ip);
   const minute = `m:${new Date(now).toISOString().slice(0, 16)}`;
   const day = localDay(now, cfg.dashboard.utcOffsetMinutes);
   const dayKey = `d:${day}`;
   const key = [row.site, ip, row.category];
-  const upsert = `INSERT INTO ${RATE_TABLE} (site, ip, category, bucket, n) VALUES (?, ?, ?, ?, 1) ON CONFLICT (site, ip, category, bucket) DO UPDATE SET n = n + 1`;
+  const siteKey = [row.site, SITE_KEY, SITE_KEY];
+  const conflict = `ON CONFLICT (site, ip, category, bucket) DO UPDATE SET n = n + 1`;
   const count = `COALESCE((SELECT n FROM ${RATE_TABLE} WHERE site = ? AND ip = ? AND category = ? AND bucket = ?), 0)`;
-  const within = `${count} <= ? AND ${count} < ?`;
-  const withinParams = [...key, minute, perMinute, ...key, dayKey, perDay];
+  const within = `${count} <= ? AND ${count} < ? AND ${count} < ?`;
+  const withinParams = [...key, minute, perMinute, ...key, dayKey, perDay, ...siteKey, dayKey, sitePerDay];
   const cols = "ts, site, path, method, status, bot, category, verify, disallowed, suspicious, ip, country";
   return [
-    { sql: upsert, params: [...key, minute] },
+    { sql: `INSERT INTO ${RATE_TABLE} (site, ip, category, bucket, n) VALUES (?, ?, ?, ?, 1) ${conflict}`, params: [...key, minute] },
     { sql: `INSERT INTO ${TABLE} (${cols}) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${within}`, params: [...recordParams(row), ...withinParams] },
+    // 記録したとき（changes() = 1）だけ、IP ごととサイト全体の 1 日の件数を増やす（この文の changes() は 2 か 0 になる）
     {
-      sql: `INSERT INTO ${DROPPED_TABLE} (site, day, ip, category, n) SELECT ?, ?, ?, ?, 1 WHERE NOT (${within}) ON CONFLICT (site, day, ip, category) DO UPDATE SET n = n + 1`,
-      params: [row.site, day, ip, row.category, ...withinParams],
+      sql: `INSERT INTO ${RATE_TABLE} (site, ip, category, bucket, n) SELECT ?, ?, ?, ?, 1 WHERE changes() = 1 UNION ALL SELECT ?, ?, ?, ?, 1 WHERE changes() = 1 ${conflict}`,
+      params: [...key, dayKey, ...siteKey, dayKey],
     },
+    // 記録しなかったとき（直前の文が何も変えていない）だけ、超過の件数を数える
     {
-      sql: `INSERT INTO ${RATE_TABLE} (site, ip, category, bucket, n) SELECT ?, ?, ?, ?, 1 WHERE ${within} ON CONFLICT (site, ip, category, bucket) DO UPDATE SET n = n + 1`,
-      params: [...key, dayKey, ...withinParams],
+      sql: `INSERT INTO ${DROPPED_TABLE} (site, day, ip, category, n) SELECT ?, ?, ?, ?, 1 WHERE changes() = 0 ON CONFLICT (site, day, ip, category) DO UPDATE SET n = n + 1`,
+      params: [row.site, day, ip, row.category],
     },
+    { sql: `SELECT ${count} AS n`, params: [...siteKey, dayKey], siteDay: true },
   ];
 }
 
@@ -537,31 +566,54 @@ export function purgeAuxQueries(c, site, now = new Date()) {
 }
 
 /**
- * D1 が無いとき（console に出すだけ）の上限。Worker の 1 つのインスタンスの中だけで数える。
- * check(row, now) は "ok" / "drop"（その分で最初の超過は "first-drop"）を返す
+ * Worker のインスタンスの中だけで数える上限（保存先に書く前の関門）。
+ * check(row, now) の返り値:
+ *   "ok"         … 保存先に書く
+ *   "first-drop" … IP ごとの上限を超えた最初の 1 回（保存先に書いて、超過として数えさせる）
+ *   "drop"       … 書かない（同じ IP の続きの超過・サイト全体の 1 日の上限に達したあと）
+ *   "site-drop"  … このインスタンスの 1 分の書き込み（sitePerMinute）を超えた最初の 1 回（書かない）
+ * markFull(now) … 保存先が「サイト全体の 1 日の上限に達した」と返したとき、その日はもう書かない
+ * 同じ IP の続きの超過を保存先に書かないので、D1 の超過の件数（crawl_dropped）は実際より少なくなる（下限の目安）
  */
 export function createMemoryLimiter(c) {
   const cfg = resolveConfig(c);
+  const offset = cfg.dashboard.utcOffsetMinutes;
   const counts = new Map();
+  // サイト全体の数え上げは counts と別に持つ（counts を消しても戻らないように）
+  let site = { minute: "", n: 0 };
+  let fullDay = null;
   return {
     check(row, now = new Date()) {
       if (!cfg.rateLimit) return "ok";
-      const base = `${row.site}|${row.ip ?? ""}|${row.category}`;
-      const minute = `${base}|m:${new Date(now).toISOString().slice(0, 16)}`;
-      const day = `${base}|d:${localDay(now, cfg.dashboard.utcOffsetMinutes)}`;
+      const { perMinute, perDay, sitePerMinute } = cfg.rateLimit;
+      const today = localDay(now, offset);
+      if (fullDay === today) return "drop";
+      const minuteKey = new Date(now).toISOString().slice(0, 16);
+      const base = `${row.site}|${rateKeyIp(row.ip)}|${row.category}`;
+      const minute = `${base}|m:${minuteKey}`;
+      const day = `${base}|d:${today}`;
       if (counts.size > 10000) counts.clear(); // メモリを使いすぎない
       // 1 分は来た回数、1 日は記録した件数（writeStatements と同じ数え方）
       const m = (counts.get(minute) ?? 0) + 1;
       const d = counts.get(day) ?? 0;
       counts.set(minute, m);
-      if (m <= cfg.rateLimit.perMinute && d < cfg.rateLimit.perDay) {
-        counts.set(day, d + 1);
-        return "ok";
+      let verdict;
+      if (m <= perMinute && d < perDay) verdict = "ok";
+      else {
+        const dropKey = `${base}|drop:${m > perMinute ? minute : day}`;
+        if (counts.has(dropKey)) return "drop";
+        counts.set(dropKey, 1);
+        verdict = "first-drop";
       }
-      const dropKey = `${base}|drop:${m > cfg.rateLimit.perMinute ? minute : day}`;
-      const first = !counts.has(dropKey);
-      counts.set(dropKey, 1);
-      return first ? "first-drop" : "drop";
+      // 保存先に書く分だけ、サイト全体の 1 分の回数に数える
+      if (site.minute !== minuteKey) site = { minute: minuteKey, n: 0 };
+      site.n++;
+      if (site.n > sitePerMinute) return site.n === sitePerMinute + 1 ? "site-drop" : "drop";
+      if (verdict === "ok") counts.set(day, d + 1);
+      return verdict;
+    },
+    markFull(now = new Date()) {
+      fullDay = localDay(now, offset);
     },
   };
 }
@@ -645,6 +697,15 @@ export function summaryQueries(c, f) {
     disallowed: q(list, ["disallowed = 1"]),
     suspicious: q(list, ["suspicious = 1"]),
     ...droppedQueries(f),
+    // サイト全体の 1 日の上限（sitePerDay）に達した日（数え上げは 2 日分しか残らないので、今日と昨日だけ分かる）
+    ...(cfg.rateLimit && f.site !== "*"
+      ? {
+          siteFull: {
+            sql: `SELECT substr(bucket, 3) AS day FROM ${RATE_TABLE} WHERE site = ? AND ip = '${SITE_KEY}' AND category = '${SITE_KEY}' AND bucket LIKE 'd:%' AND n >= ? ORDER BY bucket`,
+            params: [f.site, cfg.rateLimit.sitePerDay],
+          },
+        }
+      : {}),
     // ほかのアプリの siteId は、dashboard.sites が "all" のときだけ一覧にする
     ...(cfg.dashboard.sites === "all" ? { sites: { sql: `SELECT DISTINCT site FROM ${TABLE} WHERE ts >= ? ORDER BY site LIMIT 100`, params: [f.since] } } : {}),
   };
@@ -693,6 +754,7 @@ export function shapeSummary(f, rows) {
       rows: r("dropped").map((x) => ({ ip: x.ip || null, category: x.category, count: x.n })),
     },
     sites: r("sites").map((x) => x.site),
+    siteFullDays: r("siteFull").map((x) => x.day),
   };
 }
 
@@ -808,7 +870,11 @@ ${siteSelect}
 <section><h2>名乗りが IP と合わない（unverified）</h2><p class="hint">公開されている IP 範囲の外から来ています。UA の偽装の可能性があります（範囲が古いと正規のものも混じります）。</p>${table(logHead, logRows(s.unverified))}</section>
 <section><h2>robots.txt で止めたパスに来たボット（disallowed）</h2><p class="hint">利用者の依頼で取得するボット（user）は robots.txt を守らない場合があると各社が明記しています。</p>${table(logHead, logRows(s.disallowed))}</section>
 <section><h2>脆弱性スキャン（suspicious）</h2>${table(logHead, logRows(s.suspicious))}</section>
-<section><h2>上限を超えて記録しなかった分（${esc(s.dropped?.total ?? 0)} 件）</h2><p class="hint">同じ IP・同じカテゴリの記録が上限（rateLimit）を超えた分は、行を作らず件数だけ数えています。</p>${table(
+<section><h2>上限を超えて記録しなかった分（少なくとも ${esc(s.dropped?.total ?? 0)} 件）</h2><p class="hint">同じ IP（IPv6 は /64）・同じカテゴリの記録が上限（rateLimit）を超えた分は、行を作らず件数だけ数えています。D1 への書き込みを抑えるため、続けて超えた分の一部は数えていません。</p>${
+      s.siteFullDays?.length
+        ? `<p class="notice">サイト全体の 1 日の上限（rateLimit.sitePerDay）に達したため、${s.siteFullDays.map((d) => esc(d)).join("・")} はそれ以降を記録していません。大量のアクセスを受けている可能性があります。</p>`
+        : ""
+    }${table(
       ["IP", "カテゴリ", "件数"],
       (s.dropped?.rows ?? []).map((d) => [esc(d.ip ?? ""), catTag(d.category), esc(d.count)]),
     )}</section>`;
@@ -870,6 +936,7 @@ export function buildDigest(c, summary, label) {
     s.suspicious.length && `suspicious ${s.suspicious.length}`,
   ].filter(Boolean);
   if (warn.length) lines.push(`⚠ ${warn.join(" / ")}（各 50 件まで）`);
-  if (s.dropped?.total) lines.push(`上限を超えて記録しなかった分: ${s.dropped.total} 件`);
+  if (s.dropped?.total) lines.push(`上限を超えて記録しなかった分: 少なくとも ${s.dropped.total} 件`);
+  if (s.siteFullDays?.includes(label)) lines.push("⚠ サイト全体の 1 日の上限（sitePerDay）に達し、それ以降は記録していません");
   return lines.join("\n").replace(/[`@]/g, "").slice(0, 1900);
 }

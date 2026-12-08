@@ -2,6 +2,7 @@
 // - ボットと脆弱性スキャン（suspicious）のリクエストだけを記録する。人間のアクセスは IP も含めて保存しない
 // - 応答はハンドラーが返したものをそのまま返し、記録は ctx.waitUntil で後から行う（記録の失敗は応答に影響しない）
 // - GET {dashboard.path}（既定 /__crawl）に Basic 認証付きのダッシュボード（?format=json で JSON）
+//   http:// で開いたときは、パスワードを聞く前に https:// へ移す（localhost を除く）
 //
 // 使い方（既存 Worker に組み込む）:
 //   import crawlConfig from "./crawl.config.json";
@@ -35,7 +36,7 @@ import {
 import RANGES from "./crawl-ranges.json" with { type: "json" };
 
 // 版の番号（crawl-lib.mjs と同じでなければ、片方だけ差し替えたことになる。crawl-ranges.mjs も crawl-lib.mjs と照合する）
-export const VERSION = "0.3.0";
+export const VERSION = "0.4.0";
 if (LIB_VERSION !== VERSION)
   throw new Error(`crawl-worker.mjs (${VERSION}) と crawl-lib.mjs (${LIB_VERSION}) の版が違います。kit のファイルは丸ごと差し替えてください`);
 
@@ -51,7 +52,8 @@ const SECURITY_HEADERS = {
 };
 
 // ---- 保存先のアダプター ----
-// { kind, write(row, { config, now }), summary(config, filters) | null, purge(site, beforeIso, { config, now }) }
+// { kind, write(row, { config, now, verdict }) → { siteFull? } | void, summary(config, filters) | null, purge(site, beforeIso, { config, now }) }
+// write が { siteFull: true } を返すと、そのインスタンスはその日もう書かない（サイト全体の 1 日の上限）
 // 後から Analytics Engine などを足すときは、この形のオブジェクトを options.store で渡す
 
 /** D1 に保存する */
@@ -60,8 +62,12 @@ export function createD1Store(db) {
     kind: "d1",
     // 上限の数え上げ・記録・超過の件数を 1 回の batch（トランザクション）で行う
     async write(row, { config, now = new Date() } = {}) {
-      const stmts = writeStatements(config ?? { siteId: row.site }, row, now);
-      await db.batch(stmts.map((q) => db.prepare(q.sql).bind(...q.params)));
+      const cfg = resolveConfig(config ?? { siteId: row.site });
+      const stmts = writeStatements(cfg, row, now);
+      const results = await db.batch(stmts.map((q) => db.prepare(q.sql).bind(...q.params)));
+      const i = stmts.findIndex((q) => q.siteDay);
+      if (i === -1 || !cfg.rateLimit) return {};
+      return { siteFull: (results[i]?.results?.[0]?.n ?? 0) >= cfg.rateLimit.sitePerDay };
     },
     async summary(config, f) {
       const queries = Object.entries(summaryQueries(config, f));
@@ -86,13 +92,14 @@ export function createD1Store(db) {
 
 /**
  * 保存先が無いとき: console に1行ずつ出すだけ（ダッシュボードは「保存先なし」と表示）。
- * limiter（createMemoryLimiter）を渡すと、上限を超えた分は出さない（その分で最初の1回だけ知らせる）
+ * withCrawlLog は書く前に上限を判定し、その結果を verdict で渡す。
+ * 単体で使うときは limiter（createMemoryLimiter）を渡すと、上限を超えた分は出さない（その分で最初の1回だけ知らせる）
  */
 export function createConsoleStore(limiter = null) {
   return {
     kind: "console",
-    async write(row, { now = new Date() } = {}) {
-      const r = limiter ? limiter.check(row, now) : "ok";
+    async write(row, { now = new Date(), verdict } = {}) {
+      const r = verdict ?? (limiter ? limiter.check(row, now) : "ok");
       if (r === "ok") console.log(`[crawl] ${JSON.stringify(row)}`);
       else if (r === "first-drop") console.log(`[crawl] 上限を超えたため、この IP・カテゴリの記録を止めます（${row.category}）`);
     },
@@ -114,6 +121,8 @@ function respond(body, status, type, extra = {}) {
   return new Response(body, { status, headers: { "content-type": type, ...SECURITY_HEADERS, ...extra } });
 }
 const TEXT = "text/plain; charset=utf-8";
+// http:// のままパスワードを聞いてよいホスト（ローカル開発）
+const isLocalHost = (host) => host === "localhost" || host.endsWith(".localhost") || host === "127.0.0.1" || host === "[::1]";
 
 /** ダッシュボードの応答（認証・絞り込み・HTML / JSON） */
 export async function crawlDashboard(config, request, env, options = {}) {
@@ -123,15 +132,23 @@ export async function crawlDashboard(config, request, env, options = {}) {
     if (token) console.error(`[crawl] CRAWL_TOKEN が短すぎるため、ダッシュボードを無効にしています（${MIN_TOKEN_LENGTH} 文字以上）`);
     return respond("Not Found", 404, TEXT);
   }
+  const url = new URL(request.url);
+  // http:// でパスワードを聞くと平文で流れるので、聞く前に https:// へ移す
+  if (url.protocol === "http:" && !isLocalHost(url.hostname)) {
+    url.protocol = "https:";
+    return respond(null, 308, TEXT, { location: url.href });
+  }
+  // https のときは HSTS を付ける（このホストへの次からの http:// をブラウザが https:// にする。サブドメインには付けない）
+  const hsts = url.protocol === "https:" ? { "strict-transport-security": "max-age=31536000" } : {};
+  const send = (body, status, type, extra = {}) => respond(body, status, type, { ...hsts, ...extra });
   const password = basicPassword(request.headers.get("authorization"));
   // パスワードが無いときも比較して、応答までの時間をそろえる
   const ok = await safeEqual(password ?? "", token);
   if (password == null || !ok) {
-    return respond("認証が必要です", 401, TEXT, { "www-authenticate": 'Basic realm="crawl-kit", charset="UTF-8"' });
+    return send("認証が必要です", 401, TEXT, { "www-authenticate": 'Basic realm="crawl-kit", charset="UTF-8"' });
   }
-  if (request.method !== "GET" && request.method !== "HEAD") return respond("Method Not Allowed", 405, TEXT, { allow: "GET, HEAD" });
+  if (request.method !== "GET" && request.method !== "HEAD") return send("Method Not Allowed", 405, TEXT, { allow: "GET, HEAD" });
 
-  const url = new URL(request.url);
   const f = parseFilters(cfg, url.searchParams, options.now?.() ?? new Date());
   const store = options.store?.(env) ?? resolveStore(cfg, env);
   let summary = null;
@@ -140,15 +157,15 @@ export async function crawlDashboard(config, request, env, options = {}) {
       summary = await store.summary(cfg, f);
     } catch (e) {
       console.error("[crawl] 集計に失敗しました", e);
-      return respond("集計に失敗しました（schema.sql を D1 に適用したか確認してください）", 500, TEXT);
+      return send("集計に失敗しました（schema.sql を D1 に適用したか確認してください）", 500, TEXT);
     }
   }
   const head = request.method === "HEAD";
   if (url.searchParams.get("format") === "json") {
     const body = JSON.stringify(summary ?? { error: "保存先（D1）がありません", storage: store.kind }, null, 2);
-    return respond(head ? null : body, 200, "application/json; charset=utf-8");
+    return send(head ? null : body, 200, "application/json; charset=utf-8");
   }
-  return respond(head ? null : renderDashboard(cfg, summary, f), 200, "text/html; charset=utf-8");
+  return send(head ? null : renderDashboard(cfg, summary, f), 200, "text/html; charset=utf-8");
 }
 
 // ---- 記録 ----
@@ -167,6 +184,7 @@ function requestInfo(request, status) {
 /**
  * 既存の fetch ハンドラーを包む。
  * options: { ranges（crawl-ranges.json の中身。既定は同梱のもの）, store(env)（保存先を差し替える）, now() }
+ * 上限（rateLimit）は、保存先に書く前に Worker のインスタンスの中で判定する（差し替えた保存先にも効く）
  */
 export function withCrawlLog(config, handler, options = {}) {
   const { errors, warnings } = checkConfig(config);
@@ -174,12 +192,43 @@ export function withCrawlLog(config, handler, options = {}) {
   warnings.forEach((w) => console.warn(`[crawl] ⚠ ${w}`));
   const cfg = resolveConfig(config);
   const ranges = options.ranges ?? RANGES;
-  // D1 が無いときの上限（Worker のインスタンスの中だけで数える）
   const limiter = createMemoryLimiter(cfg);
+
+  // 記録（ここで何が起きても応答には影響させない）
+  const record = (request, env, ctx, status, extra = {}) => {
+    try {
+      const now = options.now?.() ?? new Date();
+      const row = buildRecord(cfg, { ...requestInfo(request, status), ...extra }, ranges, now);
+      if (!row) return;
+      const verdict = limiter.check(row, now);
+      if (verdict === "drop") return;
+      if (verdict === "site-drop") {
+        console.warn(`[crawl] この Worker インスタンスの 1 分の記録の上限（rateLimit.sitePerMinute = ${cfg.rateLimit.sitePerMinute}）を超えたため、この分の残りは記録しません`);
+        return;
+      }
+      const task = Promise.resolve()
+        .then(() => (options.store?.(env) ?? resolveStore(cfg, env)).write(row, { config: cfg, now, verdict }))
+        .then((r) => {
+          if (r?.siteFull) {
+            limiter.markFull(now);
+            console.warn(`[crawl] サイト全体の 1 日の記録の上限（rateLimit.sitePerDay = ${cfg.rateLimit.sitePerDay}）に達したため、今日はもう記録しません`);
+          }
+        })
+        .catch((e) => console.error("[crawl] 記録に失敗しました", e));
+      if (typeof ctx?.waitUntil === "function") ctx.waitUntil(task);
+    } catch (e) {
+      console.error("[crawl] 記録の準備に失敗しました", e);
+    }
+  };
 
   return async (request, env, ctx) => {
     const { pathname } = new URL(request.url);
-    if (isDashboard(cfg, pathname)) return crawlDashboard(cfg, request, env, options);
+    if (isDashboard(cfg, pathname)) {
+      const res = await crawlDashboard(cfg, request, env, options);
+      // パスワードを送ってきて 401 になった（＝誤ったパスワード）ものは suspicious として記録する（総当たりに気づけるように）
+      if (res.status === 401 && request.headers.has("authorization")) record(request, env, ctx, 401, { authFailed: true });
+      return res;
+    }
 
     let response;
     let error;
@@ -188,21 +237,7 @@ export function withCrawlLog(config, handler, options = {}) {
     } catch (e) {
       error = e;
     }
-
-    // 記録（ここで何が起きても応答には影響させない）
-    try {
-      const now = options.now?.() ?? new Date();
-      const row = buildRecord(cfg, requestInfo(request, error ? 500 : response?.status), ranges, now);
-      if (row) {
-        const task = Promise.resolve()
-          .then(() => (options.store?.(env) ?? resolveStore(cfg, env, limiter)).write(row, { config: cfg, now }))
-          .catch((e) => console.error("[crawl] 記録に失敗しました", e));
-        if (typeof ctx?.waitUntil === "function") ctx.waitUntil(task);
-      }
-    } catch (e) {
-      console.error("[crawl] 記録の準備に失敗しました", e);
-    }
-
+    record(request, env, ctx, error ? 500 : response?.status);
     if (error) throw error;
     return response;
   };

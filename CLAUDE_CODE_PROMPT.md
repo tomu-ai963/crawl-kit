@@ -24,7 +24,7 @@
    - favicon など記録しなくてよい静的ファイルを ignorePaths に入れる
    - 自分で動かしている死活監視などがあれば、そのボット名を ignoreBots に入れる（README「自分の監視を記録しない」。決めた内容を報告する）
    - 1 つの D1 をほかのアプリと共有する場合、dashboard.sites は既定の "self" のままにする（全アプリを見る 1 つだけ "all"。決めた内容を報告する）
-   - rateLimit は既定（1 分 30 回・1 日 1000 件）のままでよい。変えるなら理由を報告する
+   - rateLimit は既定（IP ごとに 1 分 30 回・1 日 1000 件、サイト全体で 1 日 10000 件、インスタンスごとに 1 分 300 回）のままでよい。変えるなら理由を報告する
 3. 既存の fetch を withCrawlLog() で包む（既存ルーティングは壊さない）
    - withGeo を使っていれば withCrawlLog(crawlConfig, withGeo(geoConfig, handler)) の順にする
    - 既存の scheduled があれば withCrawlScheduled(crawlConfig, 既存の scheduled) で包む
@@ -44,7 +44,8 @@
   - 普通のブラウザ UA は記録されない
   - /.env へのアクセスが suspicious として記録される
   - /__crawl が Basic 認証付きで表示され、?format=json で JSON が返る
-  - 同じ UA で rateLimit.perMinute を超えて連続アクセスすると、超えた分が JSON の dropped に数えられる
+  - 同じ UA で rateLimit.perMinute を超えて連続アクセスすると、超えた分が JSON の dropped に数えられる（続けて超えた分は数えないので、件数は 1 以上でよい）
+  - /__crawl に誤ったパスワードを送ると、suspicious として記録される
   - 静的アセットを使っている場合、run_worker_first に入れたページ（/ や /llms.txt）を GPTBot で取得して記録される
 - node crawl/crawl-ranges.mjs crawl/crawl-ranges.json --check が通る（既存のテストがあれば、そこに入れてもよい）
 - 既存のテストがすべて通る
