@@ -11,7 +11,9 @@
   },
   "rateLimit": {
     "perMinute": 30,
-    "perDay": 1000
+    "perDay": 1000,
+    "sitePerDay": 10000,
+    "sitePerMinute": 300
   },
   "ignorePaths": [
     "/favicon.ico",
