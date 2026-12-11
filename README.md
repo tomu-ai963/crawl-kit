@@ -3,7 +3,14 @@
 Cloudflare Workers に組み込むと、AI クローラー・ボットが**いつ・どのページを**見に来たかを記録し、ダッシュボードで確認できるキットです。
 依存パッケージはありません（Node 18+。テストの D1 は `node:sqlite` を使うので Node 22.5+、無ければその分はスキップ）。
 
-姉妹キットの GEO Kit（AI に読み取ってもらうための llms.txt・robots.txt など）と重ねて使えます。
+姉妹キットの [GEO Kit](https://github.com/tomu-ai963/geo-kit)（AI に読み取ってもらうための llms.txt・robots.txt など）と重ねて使えます。
+
+```bash
+git clone https://github.com/tomu-ai963/crawl-kit.git
+```
+
+必要なファイルを自分のリポジトリにコピーして使います（npm には公開していません）。
+手順は「[組み込み方](#組み込み方cloudflare-workers)」にあります。Claude Code に任せる場合は、[CLAUDE_CODE_PROMPT.md](CLAUDE_CODE_PROMPT.md) を貼り付けてください。
 
 ## 見えるもの
 
@@ -125,7 +132,7 @@ Cloudflare は確認済みボットの情報を `request.cf.botManagement.verifi
 
 ## 組み込み方（Cloudflare Workers）
 
-1. `crawl-lib.mjs` `crawl-worker.mjs` `crawl-ranges.mjs` `crawl-ranges.json` `crawl.config.json` `schema.sql`（TypeScript なら `*.d.mts` も）を `crawl/` などにコピー
+1. `crawl-lib.mjs` `crawl-worker.mjs` `crawl-ranges.mjs` `crawl-ranges.json` `crawl.config.json` `schema.sql` `LICENSE`（TypeScript なら `*.d.mts` も）を `crawl/` などにコピー
 2. `crawl.config.json` を編集（`siteId` は必ず変える）
 3. 既存の fetch を `withCrawlLog` で包む
 
@@ -198,7 +205,7 @@ GitHub Pages はサーバー側でコードを動かせず、アクセスの記�
 ## D1 の準備（本番）
 
 D1 が無い場合も動きます（記録は `console` に1行ずつ出るだけで、ダッシュボードは「保存先なし」と表示）。
-以下は手順の控えです。**本番の D1 の作成・マイグレーション・シークレットの登録は、組み込むアプリごとに確認を取ってから実行してください。**
+以下のうち `d1 create`・`--remote`・`secret put` は、**本番の Cloudflare アカウントを変更します。**先に `--local` で確かめてください。
 
 ```bash
 # 1. D1 を作る（複数のアプリで 1 つを共有してもよい。siteId で区別する）
@@ -360,3 +367,7 @@ curl -A "GPTBot/1.4" http://localhost:8787/          # unverified として記�
 curl -u "crawl:<.dev.vars の値>" "http://localhost:8787/__crawl?format=json"
 curl "http://localhost:8787/__scheduled?cron=17+18+*+*+*"   # cron を手で動かす
 ```
+
+## ライセンス
+
+[MIT](LICENSE)

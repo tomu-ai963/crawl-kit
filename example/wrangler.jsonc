@@ -5,7 +5,7 @@
 {
   "name": "crawl-kit-example",
   "main": "worker.mjs",
-  "compatibility_date": "2026-11-01",
+  "compatibility_date": "2026-10-01",
   "d1_databases": [
     {
       "binding": "CRAWL_DB",
