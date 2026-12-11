@@ -1,6 +1,6 @@
 // Crawl Kit — 判定・検証・集計・ダッシュボード HTML（Node / Cloudflare Workers 共通・依存なし・副作用なし）
 // 版の番号。組み込み先のテストで照合すると、コピー元（kit 本体）とのずれに気づける
-export const VERSION = "0.4.0";
+export const VERSION = "0.4.1";
 
 // ---- カテゴリ ----
 // training      … 学習用のクローラー
@@ -143,12 +143,15 @@ const tokenRe = (t) => new RegExp(`(?:^|[^a-z0-9-])${escRe(t)}(?:$|[^a-z0-9-])`,
 const BOT_MATCHERS = BOTS.map((b) => ({ bot: b, res: (b.tokens ?? [b.name]).map(tokenRe) }));
 const cleanName = (s) => s.replace(/[^\w.-]/g, "").slice(0, 40) || "other";
 
+// 判定に使う UA の長さ（極端に長い UA で正規表現に時間をかけさせない）
+const UA_MAX = 512;
+
 /**
  * User-Agent からボットを判定する。人間（ブラウザ）なら null。
  * 返り値: { name, operator, category, ranges }（表に無いボットは operator: null, ranges: null）
  */
 export function detectBot(ua) {
-  const s = String(ua ?? "").trim();
+  const s = String(ua ?? "").trim().slice(0, UA_MAX);
   if (!s) return { name: "(UA なし)", operator: null, category: "other-bot", ranges: null };
   for (const { bot, res } of BOT_MATCHERS) if (res.some((re) => re.test(s))) return { name: bot.name, operator: bot.operator, category: bot.category, ranges: bot.ranges };
   if (APP_CLIENTS.test(s)) return null;
@@ -157,6 +160,10 @@ export function detectBot(ua) {
   // （「CUBOT」のような端末名を誤って拾わないよう、bot の文字だけでは判定しない）
   const versioned = s.match(/([a-z][\w.-]*?(?:bot|crawler|spider|scraper|fetcher))\/\d/i);
   if (versioned) return { name: cleanName(versioned[1]), operator: null, category: "other-bot", ranges: null };
+  // 「compatible; Bytespider; …」のように、バージョンも連絡先の URL も無いもの。
+  // 「compatible;」の直後の名前だけを見る（端末名は来ない場所なので、CUBOT などは拾わない）
+  const compatible = s.match(/\bcompatible;\s*([a-z][\w.-]*?(?:bot|crawler|spider|scraper|fetcher))(?=[\s;),/]|$)/i);
+  if (compatible) return { name: cleanName(compatible[1]), operator: null, category: "other-bot", ranges: null };
   if (/\+https?:\/\//i.test(s) || !/^mozilla\//i.test(s)) {
     const named = s.match(/([a-z][\w.-]*?(?:bot|crawler|spider|scraper|fetcher))\b/i) ?? s.match(/^([a-z][\w.-]*)/i);
     return { name: cleanName(named ? named[1] : "other"), operator: null, category: "other-bot", ranges: null };
@@ -229,6 +236,12 @@ export function parseCidr(cidr) {
   return { v: ip.v, net: ip.n & mask, mask, bits };
 }
 
+/** 範囲が広すぎないか（IPv4 は /16、IPv6 は /32 より広いものは、取得元の誤り・改ざんとみなす。全世界が「確認済み」になるのを防ぐ） */
+function checkWidth(cidr) {
+  const { v, bits } = parseCidr(cidr);
+  if (bits < (v === 4 ? 16 : 32)) throw new Error(`CIDR の範囲が広すぎます: ${cidr}`);
+}
+
 /** ip が cidr の範囲内か（どちらも文字列） */
 export function ipInCidr(ip, cidr) {
   const a = parseIp(ip);
@@ -285,9 +298,9 @@ export function checkRanges(ranges, { now = new Date(), maxAgeDays = 60 } = {}) 
     }
     for (const p of set.prefixes) {
       try {
-        parseCidr(p);
-      } catch {
-        errors.push(`sets.${key}.prefixes に不正な CIDR があります: ${p}`);
+        checkWidth(p);
+      } catch (e) {
+        errors.push(`sets.${key}.prefixes に不正な CIDR があります（${e.message}）`);
       }
     }
     if (set.fetchedAt) {
@@ -306,7 +319,7 @@ export function extractPrefixes(json) {
   for (const p of json.prefixes) {
     const cidr = p?.ipv4Prefix ?? p?.ipv6Prefix;
     if (typeof cidr !== "string") continue;
-    parseCidr(cidr); // 不正なら例外
+    checkWidth(cidr); // 不正・広すぎるなら例外
     if (!out.includes(cidr)) out.push(cidr);
   }
   if (out.length === 0) throw new Error("CIDR が1件もありません");

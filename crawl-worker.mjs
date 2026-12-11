@@ -36,7 +36,7 @@ import {
 import RANGES from "./crawl-ranges.json" with { type: "json" };
 
 // 版の番号（crawl-lib.mjs と同じでなければ、片方だけ差し替えたことになる。crawl-ranges.mjs も crawl-lib.mjs と照合する）
-export const VERSION = "0.4.0";
+export const VERSION = "0.4.1";
 if (LIB_VERSION !== VERSION)
   throw new Error(`crawl-worker.mjs (${VERSION}) と crawl-lib.mjs (${LIB_VERSION}) の版が違います。kit のファイルは丸ごと差し替えてください`);
 

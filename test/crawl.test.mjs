@@ -1005,6 +1005,52 @@ test("ignorePaths の前方一致の下でも、suspiciousPaths へのアクセ�
 });
 
 // ---- 版 ----
+// ---- 0.4.1 ----
+test("判定: バージョンも連絡先の URL も無い「compatible; XxxBot」もボットとして記録する", () => {
+  const cases = [
+    ["Bytespider", "Mozilla/5.0 (compatible; Bytespider; spider-feedback@bytedance.com)"],
+    ["Bytespider", "Mozilla/5.0 (Linux; Android 5.0) AppleWebKit/537.36 (KHTML, like Gecko) Mobile Safari/537.36 (compatible; Bytespider; spider-feedback@bytedance.com)"],
+    ["SemrushBot", "Mozilla/5.0 (compatible; SemrushBot)"],
+    ["ExampleCrawler", "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; ExampleCrawler; contact@example.com)"],
+  ];
+  for (const [name, ua] of cases) {
+    assert.equal(detectBot(ua)?.name, name, ua);
+    assert.equal(detectBot(ua).category, "other-bot");
+    assert.equal(buildRecord(CONFIG, { path: "/", ua }, RANGES)?.bot, name);
+  }
+  // 端末名・古いブラウザは人間のまま
+  for (const ua of [
+    UA.cubot,
+    "Mozilla/5.0 (Linux; Android 9; CUBOT) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+    "Mozilla/5.0 (compatible; MSIE 10.0; Windows NT 6.1; Trident/6.0)",
+    "Mozilla/5.0 (compatible; MSIE 10.0; Windows Phone 8.0; Trident/6.0; IEMobile/10.0; CUBOT)",
+    "Mozilla/5.0 (compatible; Robotics Browser; Windows NT 10.0)",
+  ])
+    assert.equal(detectBot(ua), null, ua);
+});
+
+test("判定: 極端に長い UA は先頭だけを見る（判定に時間をかけさせない）", () => {
+  for (const ua of ["a".repeat(100000), "Mozilla/5.0 " + "a".repeat(100000), "Mozilla/5.0 (compatible; " + "a".repeat(100000)]) {
+    const t = performance.now();
+    detectBot(ua);
+    const ms = performance.now() - t;
+    assert.ok(ms < 100, `${ms}ms かかった`);
+  }
+  assert.equal(detectBot(UA.gptbot + " " + "a".repeat(100000)).name, "GPTBot");
+});
+
+test("IP 範囲: 広すぎる範囲（IPv4 は /16、IPv6 は /32 より広い）は取り込まず、--check でもエラー", () => {
+  const set = (p) => ({ fetchedAt: "2026-12-04", sets: { anthropic: { url: "https://example.com/x.json", fetchedAt: "2026-12-04", prefixes: [p] } } });
+  for (const [bad, key] of [["0.0.0.0/0", "ipv4Prefix"], ["10.0.0.0/15", "ipv4Prefix"], ["::/0", "ipv6Prefix"], ["2001:db8::/31", "ipv6Prefix"]]) {
+    assert.throws(() => extractPrefixes({ prefixes: [{ [key]: bad }] }), /広すぎ/, bad);
+    assert.match(checkRanges(set(bad)).errors.join(), /広すぎ/, bad);
+  }
+  for (const [good, key] of [["10.1.0.0/16", "ipv4Prefix"], ["2001:db8::/32", "ipv6Prefix"]]) {
+    assert.deepEqual(extractPrefixes({ prefixes: [{ [key]: good }] }), [good]);
+    assert.deepEqual(checkRanges(set(good)).errors, []);
+  }
+});
+
 test("VERSION: crawl-lib / crawl-worker / crawl-ranges / package.json で同じ", () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   assert.match(VERSION, /^\d+\.\d+\.\d+$/);

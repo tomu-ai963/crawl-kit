@@ -43,7 +43,7 @@ example/            ← ローカル確認用の最小の Worker（wrangler dev�
 
 #### 版の番号（コピー元とのずれに気づく）
 
-`crawl-lib.mjs` / `crawl-worker.mjs` / `crawl-ranges.mjs` は `VERSION` を export します（今は `0.4.0`）。
+`crawl-lib.mjs` / `crawl-worker.mjs` / `crawl-ranges.mjs` は `VERSION` を export します（今は `0.4.1`）。
 
 - 版が違うと、import した時点でエラーになります（一部のファイルだけ差し替えた状態を防ぐ）
 - `node crawl/crawl-ranges.mjs --version` で、組み込み先の版を表示できます
@@ -51,7 +51,7 @@ example/            ← ローカル確認用の最小の Worker（wrangler dev�
 
   ```js
   import { VERSION } from "../crawl/crawl-lib.mjs";
-  assert.equal(VERSION, "0.4.0"); // kit 本体の package.json の version と同じにする
+  assert.equal(VERSION, "0.4.1"); // kit 本体の package.json の version と同じにする
   ```
 
 `test/` `example/` `package.json` は kit 自体のテスト用です。組み込み先にはコピー不要です。
@@ -71,7 +71,8 @@ example/            ← ローカル確認用の最小の Worker（wrangler dev�
 
 - ブラウザの形（`Mozilla/` で始まる）をしていない UA は、名前が表に無くても `other-bot` にします（curl などのツール）
 - ただし Android / iOS のネイティブアプリの通信（`Dalvik/`・`CFNetwork/… Darwin/`）は利用者の端末から来るので、人間として扱い記録しません
-- `CUBOT` のような端末名を拾わないよう、「bot」の文字だけではボットと判定しません（`XxxBot/1.0` の形か、`+https://…` の連絡先があるとき）
+- `CUBOT` のような端末名を拾わないよう、「bot」の文字だけではボットと判定しません（`XxxBot/1.0` の形・`compatible; XxxBot` の形・`+https://…` の連絡先のどれかがあるとき）
+- 判定に使うのは UA の先頭 512 文字だけです（極端に長い UA で処理に時間をかけさせないため）
 
 判定表（`crawl-lib.mjs` の `BOTS`）は、各社の公式ドキュメントに載っている名前だけで作り、各行に出典 URL と確認日をコメントで書いています。
 
@@ -235,6 +236,8 @@ npx wrangler secret put CRAWL_DISCORD_WEBHOOK
 - 1 つの D1 を複数のアプリで共有する場合、各アプリの `siteId` を変えてください。
   ダッシュボードに出るのは**既定では自分の siteId だけ**です（`dashboard.sites: "self"`）。ほかのアプリの分も見たいアプリだけ `"all"` にします（下の「複数アプリで D1 を共有するとき」）
 - 保持期間（`retentionDays`）を過ぎた行は、cron で**自分の siteId の行だけ**消します（上限の数え上げ・超過の件数の古い行も消します）
+- **0.4.0 から更新する場合**: 0.4.1 もテーブルは変わりません（ファイルを丸ごと差し替える）。
+  `Bytespider` のようにバージョンも連絡先の URL も名乗らないボットが、新しく `other-bot` として記録されるようになります
 - **0.3.0 から更新する場合**: 0.4.0 もテーブルは変わりません（マイグレーション不要。ファイルを丸ごと差し替える）。
   上限の数え方が変わります（IPv6 は /64 ごと・サイト全体の上限・続けて超えた分は D1 に書かない。下の「記録の上限」）
 - **0.2.0 から更新する場合**: 0.3.0 は設定 `ignoreBots` を足しただけで、テーブルは変わりません（マイグレーション不要。ファイルを丸ごと差し替える）
@@ -333,6 +336,7 @@ npx wrangler secret put CRAWL_DISCORD_WEBHOOK
   node crawl/crawl-ranges.mjs crawl/crawl-ranges.json --check   # ネットワークなしで形式だけ確かめる（テスト・CI 用）
   ```
 
+  広すぎる範囲（IPv4 は /16、IPv6 は /32 より広いもの）は、取得元の誤りとみなして取り込みません（その会社の分は前回のまま）。
   取得日から 60 日を過ぎると `--check` が ⚠ を出します
 - 記録の対象は Worker を通ったリクエストだけです（上の `run_worker_first` を参照）
 - 記録するたびに D1 に書き込みます（上限の数え上げを含め、1 リクエストで数行）。ボットの多いサイトでは D1 の書き込み件数（無料枠）に注意してください。
