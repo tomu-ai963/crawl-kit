@@ -1060,3 +1060,80 @@ test("VERSION: crawl-lib / crawl-worker / crawl-ranges / package.json で同じ"
   const r = spawnSync(process.execPath, [RANGES_CLI, "--version"], { encoding: "utf8" });
   assert.equal(r.stdout.trim(), VERSION);
 });
+
+// ---- 0.5.0: Discord のまとめに名乗りの検証の件数 ----
+const digestOf = (rows) => {
+  const f = yesterdayFilters(CONFIG, new Date("2026-12-04T00:00:00Z"));
+  const summary = shapeSummary(f, rows);
+  return { text: buildDigest(CONFIG, summary, f.label), summary };
+};
+const lineOf = (text, head) => text.split("\n").find((l) => l.startsWith(head));
+
+test("buildDigest: 範囲のあるボットに内訳が付き、範囲の無いボットには付かない", () => {
+  const { text } = digestOf({
+    bots: [
+      { bot: "node", category: "other-bot", verify: "none", n: 5 },
+      { bot: "OAI-SearchBot", category: "search", verify: "verified", n: 3 },
+      { bot: "GPTBot", category: "training", verify: "verified", n: 1 },
+      { bot: "GPTBot", category: "training", verify: "unverified", n: 1 },
+      { bot: "meta-externalagent", category: "training", verify: "unknown", n: 4 },
+    ],
+    categories: [
+      { category: "training", n: 6 },
+      { category: "search", n: 3 },
+      { category: "other-bot", n: 5 },
+    ],
+  });
+  assert.equal(lineOf(text, "ボット:"), "ボット: node 5, meta-externalagent 4, OAI-SearchBot 3（確認済み 3）, GPTBot 2（確認済み 1・範囲外 1）");
+  // 合計の行はカテゴリの行の次
+  const lines = text.split("\n");
+  assert.equal(lines[2], "名乗りの検証: 確認済み 4 / 範囲外 1 / 範囲非公開 4");
+  assert.match(lines[1], /学習|training/);
+  assert.equal(lineOf(text, "⚠"), "⚠ 範囲外 1");
+});
+
+test("buildDigest: 名乗りの検証の行は 0 の項目を出さず、全部 0 なら行が無い", () => {
+  const only = digestOf({
+    bots: [{ bot: "OAI-SearchBot", category: "search", verify: "verified", n: 2 }],
+    categories: [{ category: "search", n: 2 }],
+  }).text;
+  assert.equal(lineOf(only, "名乗りの検証:"), "名乗りの検証: 確認済み 2");
+  assert.equal(lineOf(only, "⚠"), undefined, "範囲外が 0 なら ⚠ の行も無い");
+
+  const none = digestOf({
+    bots: [{ bot: "curl", category: "other-bot", verify: "none", n: 7 }],
+    categories: [{ category: "other-bot", n: 7 }],
+  }).text;
+  assert.equal(lineOf(none, "名乗りの検証"), undefined);
+  assert.equal(lineOf(none, "ボット:"), "ボット: curl 7");
+});
+
+test("buildDigest: 範囲外が 50 件を超えても、⚠ の行は正しい合計を出す", () => {
+  const unverified = Array.from({ length: 50 }, (_, i) => ({ path: `/p${i}`, bot: "GPTBot", ip: "203.0.113.1", ts: "2026-12-03T00:00:00Z" }));
+  const { text, summary } = digestOf({
+    bots: [
+      { bot: "GPTBot", category: "training", verify: "unverified", n: 120 },
+      { bot: "ClaudeBot", category: "training", verify: "unverified", n: 3 },
+      { bot: "ClaudeBot", category: "training", verify: "verified", n: 2 },
+    ],
+    categories: [{ category: "training", n: 125 }],
+    unverified,
+    suspicious: [{ path: "/.env", bot: null, ip: "198.51.100.1", ts: "2026-12-03T00:00:00Z" }],
+  });
+  assert.equal(summary.unverified.length, 50);
+  assert.equal(lineOf(text, "⚠"), "⚠ 範囲外 123 / suspicious 1（disallowed・suspicious は各 50 件まで）");
+  assert.equal(lineOf(text, "名乗りの検証:"), "名乗りの検証: 確認済み 2 / 範囲外 123");
+  assert.ok(!text.includes("/.env"), "パスは入れない");
+});
+
+test("buildDigest: 内訳つきでも 2000 字を超えず、` と @ を取り除く", () => {
+  const bots = Array.from({ length: 300 }, (_, i) => [
+    { bot: `@Bot\`${i}`.repeat(20), category: "training", verify: "verified", n: 100000 + i },
+    { bot: `@Bot\`${i}`.repeat(20), category: "training", verify: "unverified", n: 100000 },
+    { bot: `@Bot\`${i}`.repeat(20), category: "training", verify: "unknown", n: 100000 },
+  ]).flat();
+  const { text } = digestOf({ bots, categories: [{ category: "training", n: 90000000 }] });
+  assert.ok(text.length <= 2000, `${text.length} 字`);
+  assert.match(text, /確認済み .*・範囲外 .*・範囲非公開/);
+  assert.ok(!/[`@]/.test(text));
+});

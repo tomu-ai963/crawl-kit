@@ -43,7 +43,7 @@ example/            ← ローカル確認用の最小の Worker（wrangler dev�
 
 #### 版の番号（コピー元とのずれに気づく）
 
-`crawl-lib.mjs` / `crawl-worker.mjs` / `crawl-ranges.mjs` は `VERSION` を export します（今は `0.4.1`）。
+`crawl-lib.mjs` / `crawl-worker.mjs` / `crawl-ranges.mjs` は `VERSION` を export します（今は `0.5.0`）。
 
 - 版が違うと、import した時点でエラーになります（一部のファイルだけ差し替えた状態を防ぐ）
 - `node crawl/crawl-ranges.mjs --version` で、組み込み先の版を表示できます
@@ -51,7 +51,7 @@ example/            ← ローカル確認用の最小の Worker（wrangler dev�
 
   ```js
   import { VERSION } from "../crawl/crawl-lib.mjs";
-  assert.equal(VERSION, "0.4.1"); // kit 本体の package.json の version と同じにする
+  assert.equal(VERSION, "0.5.0"); // kit 本体の package.json の version と同じにする
   ```
 
 `test/` `example/` `package.json` は kit 自体のテスト用です。組み込み先にはコピー不要です。
@@ -236,6 +236,8 @@ npx wrangler secret put CRAWL_DISCORD_WEBHOOK
 - 1 つの D1 を複数のアプリで共有する場合、各アプリの `siteId` を変えてください。
   ダッシュボードに出るのは**既定では自分の siteId だけ**です（`dashboard.sites: "self"`）。ほかのアプリの分も見たいアプリだけ `"all"` にします（下の「複数アプリで D1 を共有するとき」）
 - 保持期間（`retentionDays`）を過ぎた行は、cron で**自分の siteId の行だけ**消します（上限の数え上げ・超過の件数の古い行も消します）
+- **0.4.1 から更新する場合**: 0.5.0 もテーブルは変わりません（マイグレーション不要。ファイルを丸ごと差し替える）。
+  Discord の前日のまとめに、名乗りの検証（確認済み・範囲外・範囲非公開）の件数が増えます（下の「Discord への前日のまとめ」）
 - **0.4.0 から更新する場合**: 0.4.1 もテーブルは変わりません（ファイルを丸ごと差し替える）。
   `Bytespider` のようにバージョンも連絡先の URL も名乗らないボットが、新しく `other-bot` として記録されるようになります
 - **0.3.0 から更新する場合**: 0.4.0 もテーブルは変わりません（マイグレーション不要。ファイルを丸ごと差し替える）。
@@ -301,7 +303,19 @@ npx wrangler secret put CRAWL_DISCORD_WEBHOOK
 
 シークレット `CRAWL_DISCORD_WEBHOOK` があれば、cron のたびに前日（`utcOffsetMinutes` の日付）の件数をまとめて送ります。
 
-- 送るのはカテゴリ別・ボット別の件数と、llms.txt などの読まれた回数・unverified / disallowed / suspicious の件数だけです。パス（外から送られてくる文字列）は送りません
+- 送るのはカテゴリ別・ボット別の件数と、名乗りの検証の件数・llms.txt などの読まれた回数・unverified / disallowed / suspicious の件数だけです。パス（外から送られてくる文字列）は送りません
+- IP 範囲が公開されているボットは、件数に内訳を付けます（`GPTBot 2（確認済み 1・範囲外 1）`）。範囲が無いボットは件数だけです
+- カテゴリの行の次に、全ボットの合計を `名乗りの検証: 確認済み 4 / 範囲外 1 / 範囲非公開 4` の形で出します（0 の項目は出さず、全部 0 なら行ごと出しません）
+- ⚠ の行の「範囲外」はボット別の集計の合計（正確な件数）です。disallowed / suspicious は一覧の件数で、50 件で頭打ちです
+- 1 通は 2000 字以内に収めます（超える分は切り詰め）。`` ` `` と `@` は取り除きます
+
+```
+**my-app** のクローラー記録（2026-12-13）: 合計 14 件
+学習用 6 / AI 検索 3 / その他のボット 5
+名乗りの検証: 確認済み 4 / 範囲外 1 / 範囲非公開 4
+ボット: node 5, meta-externalagent 4, OAI-SearchBot 3（確認済み 3）, GPTBot 2（確認済み 1・範囲外 1）
+⚠ 範囲外 1
+```
 - URL が Discord の webhook（`https://discord.com/api/webhooks/...`）でなければ送りません。`@everyone` などで通知が飛ばないようにしています
 
 ## 設定（crawl.config.json）

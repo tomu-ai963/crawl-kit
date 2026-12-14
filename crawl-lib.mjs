@@ -1,6 +1,6 @@
 // Crawl Kit — 判定・検証・集計・ダッシュボード HTML（Node / Cloudflare Workers 共通・依存なし・副作用なし）
 // 版の番号。組み込み先のテストで照合すると、コピー元（kit 本体）とのずれに気づける
-export const VERSION = "0.4.1";
+export const VERSION = "0.5.0";
 
 // ---- カテゴリ ----
 // training      … 学習用のクローラー
@@ -939,16 +939,23 @@ export function buildDigest(c, summary, label) {
   const lines = [`**${cfg.siteId}** のクローラー記録（${label}）: 合計 ${s.total} 件`];
   const cats = CATEGORIES.filter((k) => s.categories[k]).map((k) => `${CATEGORY_LABELS[k]} ${s.categories[k]}`);
   if (cats.length) lines.push(cats.join(" / "));
-  const top = s.bots.slice(0, 8).map((b) => `${b.bot} ${b.count}`);
+  const VERIFY_KEYS = ["verified", "unverified", "unknown"];
+  const sum = (k) => s.bots.reduce((a, b) => a + (b[k] ?? 0), 0);
+  // 範囲が公開されているボット（確認済みか範囲外がある）だけ、件数に内訳を付ける
+  const breakdown = (b) =>
+    (b.verified ?? 0) + (b.unverified ?? 0) > 0
+      ? `（${VERIFY_KEYS.filter((k) => b[k]).map((k) => `${VERIFY_LABELS[k]} ${b[k]}`).join("・")}）`
+      : "";
+  const verify = VERIFY_KEYS.filter((k) => sum(k)).map((k) => `${VERIFY_LABELS[k]} ${sum(k)}`);
+  if (verify.length) lines.push(`名乗りの検証: ${verify.join(" / ")}`);
+  const top = s.bots.slice(0, 8).map((b) => `${b.bot} ${b.count}${breakdown(b)}`);
   if (top.length) lines.push(`ボット: ${top.join(", ")}`);
   const files = [...new Set(s.files.map((f) => f.path))].map((p) => `${p} ${s.files.filter((f) => f.path === p).reduce((a, f) => a + f.count, 0)}`);
   if (files.length) lines.push(`ファイル: ${files.join(", ")}`);
-  const warn = [
-    s.unverified.length && `範囲外 ${s.unverified.length}`,
-    s.disallowed.length && `disallowed ${s.disallowed.length}`,
-    s.suspicious.length && `suspicious ${s.suspicious.length}`,
-  ].filter(Boolean);
-  if (warn.length) lines.push(`⚠ ${warn.join(" / ")}（各 50 件まで）`);
+  // 範囲外は bots[] の合計（正確な件数）。disallowed / suspicious は一覧の件数（50 件で頭打ち）
+  const capped = [s.disallowed.length && `disallowed ${s.disallowed.length}`, s.suspicious.length && `suspicious ${s.suspicious.length}`].filter(Boolean);
+  const warn = [sum("unverified") && `${VERIFY_LABELS.unverified} ${sum("unverified")}`, ...capped].filter(Boolean);
+  if (warn.length) lines.push(`⚠ ${warn.join(" / ")}${capped.length ? "（disallowed・suspicious は各 50 件まで）" : ""}`);
   if (s.dropped?.total) lines.push(`上限を超えて記録しなかった分: 少なくとも ${s.dropped.total} 件`);
   if (s.siteFullDays?.includes(label)) lines.push("⚠ サイト全体の 1 日の上限（sitePerDay）に達し、それ以降は記録していません");
   return lines.join("\n").replace(/[`@]/g, "").slice(0, 1900);
